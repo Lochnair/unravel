@@ -85,6 +85,13 @@ jobs:
         run: |
           set -euo pipefail
 
+          # Rust 1.102 nightly enables static PIE, which fails with these musl toolchains.
+          case "$TARGET" in
+            arm-musleabi|arm-musleabihf|armv7-musleabi|armv7-musleabihf|riscv64gc-musl)
+              export RUSTFLAGS="$RUSTFLAGS -C relocation-model=static"
+              ;;
+          esac
+
           declare -A raw_size
           declare -A stripped_size
           declare -A compressed_size
