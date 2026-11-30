@@ -53,6 +53,8 @@ ubus call unravel.wan status
 
 Use `/etc/init.d/unravel reload` after editing the UCI configuration. If you made the changes with `uci set`, run `uci commit unravel` first. Restart the service if you edit a referenced reflector pool or Lua script in place.
 
+Besides `status`, each instance has `history` and `reflectors` methods on ubus. The [ubus reference](docs/ubus.md) covers what they return.
+
 ## Other Linux routers
 
 You'll find Debian, RPM and Alpine packages on [GitHub Releases](https://github.com/Lochnair/unravel/releases), along with plain tarballs, for x86-64, ARM64 and ARMv7. The packages include a systemd or OpenRC service. Edit `/etc/unravel/wan.toml` before you start it.
@@ -64,6 +66,12 @@ If you'd rather build it yourself, run `cargo build --release --locked` with a c
 Use your usual SQM rates as the base rates, in kbit/s. unRAVEL can raise the shapers above those rates. If you want a ceiling, set `download_max_percent` or `upload_max_percent` to a percentage of the base rate (100 or higher). The minimum defaults to 20% of the base. To leave one direction alone, set its interface to `none`.
 
 If you want to see what unRAVEL would do before letting it change your rates, set `option dry_run '1'` in the UCI instance or `dry_run = true` at the top of the TOML file. Leave CAKE running while you try it.
+
+## Laws
+
+The part of unRAVEL that decides the rates is called a law. There's only one built-in law right now, SQMA, which is the rate control from sqm-autorate. I've tried to make it easy to add more, though. A new law can start out as a Lua script, which you can edit on the router and try with a restart instead of rebuilding unRAVEL. Once it's pretty stable, it can be ported to Rust as a built-in law.
+
+The [minimal example](examples/laws/minimal.lua) is a good starting point for a script law. The experimental [cake-autorate script](dist/laws/cake.lua) is a fuller one.
 
 ## License
 
