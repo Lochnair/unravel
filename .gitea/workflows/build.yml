@@ -146,7 +146,11 @@ jobs:
             tar -czf "$artifact" \
               -C "$directory" unravel \
               -C "$PWD/dist" laws/cake.lua
-            compressed_size[$variant]=$(stat -c %s "$artifact")
+            compressed_size[$variant]=$(xz -c -T1 \
+              --block-size=256KiB \
+              --check=crc32 \
+              --lzma2=preset=9e,dict=256KiB,lc=0,lp=2,pb=2 \
+              "$directory/unravel" | wc -c)
 
             echo "::endgroup::"
           }
