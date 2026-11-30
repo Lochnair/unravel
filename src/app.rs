@@ -13,7 +13,7 @@ use crate::measurement::{
     plan::{AppliedState, MeasurementPlan},
 };
 use crate::metrics::{Metric, Metrics, MetricsSender};
-use crate::platform::Platform;
+use crate::platform::{Platform, PlatformOps};
 use crate::reflector_manager::{self, ReflectorManager};
 use crate::runtime::{Direction, Runtime};
 use crate::settings::Settings;

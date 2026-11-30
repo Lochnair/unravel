@@ -10,7 +10,7 @@ use netlink_bindings::{consts, rt_link, tc};
 use netlink_socket2::NetlinkSocket;
 use thiserror::Error;
 
-use crate::platform::InterfaceStats;
+use crate::platform::{InterfaceStats, PlatformOps};
 
 const TC_H_ROOT: u32 = 0xffff_ffff;
 // CAKE's link-layer framing (`atm`/`ptm` in tc).
@@ -48,94 +48,6 @@ pub(crate) struct Platform {
 }
 
 impl Platform {
-    pub(crate) fn read_stats(&self, interface: &str) -> Result<InterfaceStats, NetlinkError> {
-        let mut socket = self
-            .stats_socket
-            .lock()
-            .map_err(|_| NetlinkError::SocketPoisoned)?;
-        let mut request = rt_link::Request::new().op_getlink_do(&Default::default());
-        request
-            .encode()
-            .push_ifname_bytes(interface.as_bytes())
-            .push_ext_mask(1 /* RTEXT_FILTER_VF */);
-
-        let mut iter = socket.request(&request)?;
-        while let Some(reply) = iter.recv() {
-            let (_, attrs) = reply?;
-            if let Ok(stats) = attrs.get_stats64() {
-                return Ok(InterfaceStats {
-                    rx_bytes: stats.rx_bytes,
-                    tx_bytes: stats.tx_bytes,
-                });
-            }
-        }
-
-        Err(NetlinkError::NoInterfaceStatsFound(interface.to_string()))
-    }
-
-    pub(crate) fn validate_shaper(&self, interface: &str) -> Result<(), NetlinkError> {
-        let mut socket = self
-            .shaper_socket
-            .lock()
-            .map_err(|_| NetlinkError::SocketPoisoned)?;
-        Self::root_qdisc(&mut socket, interface)?;
-        Ok(())
-    }
-
-    /// The largest packet CAKE puts on the wire: the MTU plus CAKE's
-    /// overhead, rounded up to whole ATM cells or PTM blocks as CAKE does.
-    pub(crate) fn wire_packet_bytes(&self, interface: &str) -> Result<Option<u32>, NetlinkError> {
-        let mut socket = self
-            .shaper_socket
-            .lock()
-            .map_err(|_| NetlinkError::SocketPoisoned)?;
-        let qdisc = Self::root_qdisc(&mut socket, interface)?;
-        let mtu = Self::link_mtu(&mut socket, interface)?;
-        Ok(Some(wire_bytes(mtu, qdisc.framing, qdisc.overhead)))
-    }
-
-    pub(crate) fn set_rate(
-        &self,
-        interface: &str,
-        bandwidth_kbit: u64,
-        dry_run: bool,
-    ) -> Result<(), NetlinkError> {
-        // Hold the lock through lookup and acknowledgement so requests sharing this socket
-        // cannot consume each other's replies.
-        let mut socket = self
-            .shaper_socket
-            .lock()
-            .map_err(|_| NetlinkError::SocketPoisoned)?;
-        let qdisc = Self::root_qdisc(&mut socket, interface)?.header;
-
-        if dry_run {
-            info!(
-                "dry-run: would set qdisc ifindex={} to {} kbit/s",
-                qdisc.ifindex, bandwidth_kbit
-            );
-            return Ok(());
-        }
-
-        let bandwidth = bandwidth_kbit * 1000 / 8;
-        let mut header = tc::Tcmsg::new();
-        header.ifindex = qdisc.ifindex;
-        header.parent = TC_H_ROOT;
-        header.handle = qdisc.handle;
-        // Modify only: CREATE/REPLACE could recreate a qdisc removed after lookup.
-        let mut request = tc::Request::new().op_newqdisc_do(&header);
-        request
-            .encode()
-            .push_kind(c"cake")
-            .nested_options_cake()
-            .push_base_rate64(bandwidth)
-            .end_nested();
-
-        let mut iter = socket.request(&request)?;
-        iter.recv_ack()?;
-
-        Ok(())
-    }
-
     fn root_qdisc(socket: &mut NetlinkSocket, interface: &str) -> Result<CakeQdisc, NetlinkError> {
         let ifindex = Self::find_interface(socket, interface)?;
         let mut header = tc::Tcmsg::new();
@@ -193,6 +105,99 @@ impl Platform {
             .recv_one()
             .map_err(|_| NetlinkError::InterfaceNotFound(interface.to_string()))?;
         Ok(header.ifi_index)
+    }
+}
+
+impl PlatformOps for Platform {
+    type StatsError = NetlinkError;
+    type ShaperError = NetlinkError;
+
+    fn read_stats(&self, interface: &str) -> Result<InterfaceStats, Self::StatsError> {
+        let mut socket = self
+            .stats_socket
+            .lock()
+            .map_err(|_| NetlinkError::SocketPoisoned)?;
+        let mut request = rt_link::Request::new().op_getlink_do(&Default::default());
+        request
+            .encode()
+            .push_ifname_bytes(interface.as_bytes())
+            .push_ext_mask(1 /* RTEXT_FILTER_VF */);
+
+        let mut iter = socket.request(&request)?;
+        while let Some(reply) = iter.recv() {
+            let (_, attrs) = reply?;
+            if let Ok(stats) = attrs.get_stats64() {
+                return Ok(InterfaceStats {
+                    rx_bytes: stats.rx_bytes,
+                    tx_bytes: stats.tx_bytes,
+                });
+            }
+        }
+
+        Err(NetlinkError::NoInterfaceStatsFound(interface.to_string()))
+    }
+
+    fn validate_shaper(&self, interface: &str) -> Result<(), Self::ShaperError> {
+        let mut socket = self
+            .shaper_socket
+            .lock()
+            .map_err(|_| NetlinkError::SocketPoisoned)?;
+        Self::root_qdisc(&mut socket, interface)?;
+        Ok(())
+    }
+
+    /// The largest packet CAKE puts on the wire: the MTU plus CAKE's
+    /// overhead, rounded up to whole ATM cells or PTM blocks as CAKE does.
+    fn wire_packet_bytes(&self, interface: &str) -> Result<Option<u32>, Self::ShaperError> {
+        let mut socket = self
+            .shaper_socket
+            .lock()
+            .map_err(|_| NetlinkError::SocketPoisoned)?;
+        let qdisc = Self::root_qdisc(&mut socket, interface)?;
+        let mtu = Self::link_mtu(&mut socket, interface)?;
+        Ok(Some(wire_bytes(mtu, qdisc.framing, qdisc.overhead)))
+    }
+
+    fn set_rate(
+        &self,
+        interface: &str,
+        bandwidth_kbit: u64,
+        dry_run: bool,
+    ) -> Result<(), Self::ShaperError> {
+        // Hold the lock through lookup and acknowledgement so requests sharing this socket
+        // cannot consume each other's replies.
+        let mut socket = self
+            .shaper_socket
+            .lock()
+            .map_err(|_| NetlinkError::SocketPoisoned)?;
+        let qdisc = Self::root_qdisc(&mut socket, interface)?.header;
+
+        if dry_run {
+            info!(
+                "dry-run: would set qdisc ifindex={} to {} kbit/s",
+                qdisc.ifindex, bandwidth_kbit
+            );
+            return Ok(());
+        }
+
+        let bandwidth = bandwidth_kbit * 1000 / 8;
+        let mut header = tc::Tcmsg::new();
+        header.ifindex = qdisc.ifindex;
+        header.parent = TC_H_ROOT;
+        header.handle = qdisc.handle;
+        // Modify only: CREATE/REPLACE could recreate a qdisc removed after lookup.
+        let mut request = tc::Request::new().op_newqdisc_do(&header);
+        request
+            .encode()
+            .push_kind(c"cake")
+            .nested_options_cake()
+            .push_base_rate64(bandwidth)
+            .end_nested();
+
+        let mut iter = socket.request(&request)?;
+        iter.recv_ack()?;
+
+        Ok(())
     }
 }
 

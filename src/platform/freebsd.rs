@@ -2,14 +2,15 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
+use std::convert::Infallible;
 use std::ffi::CString;
 use std::io;
 use std::mem::{MaybeUninit, size_of};
 use std::ptr;
 
-use log::warn;
+use log::{debug, warn};
 
-use crate::platform::InterfaceStats;
+use crate::platform::{InterfaceStats, PlatformOps};
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum FreeBsdInterfaceStatsError {
@@ -44,11 +45,11 @@ pub(crate) enum FreeBsdInterfaceStatsError {
 #[derive(Debug, Default)]
 pub(crate) struct Platform {}
 
-impl Platform {
-    pub(crate) fn read_stats(
-        &self,
-        interface: &str,
-    ) -> Result<InterfaceStats, FreeBsdInterfaceStatsError> {
+impl PlatformOps for Platform {
+    type StatsError = FreeBsdInterfaceStatsError;
+    type ShaperError = Infallible;
+
+    fn read_stats(&self, interface: &str) -> Result<InterfaceStats, Self::StatsError> {
         let interface_name = CString::new(interface)
             .map_err(FreeBsdInterfaceStatsError::InterfaceNameContainsNul)?;
         let interface_index = unsafe { libc::if_nametoindex(interface_name.as_ptr()) };
@@ -106,12 +107,12 @@ impl Platform {
         })
     }
 
-    pub(crate) fn set_rate(
+    fn set_rate(
         &self,
         interface: &str,
         bandwidth_kbit: u64,
         dry_run: bool,
-    ) -> Result<(), Infallible> {
+    ) -> Result<(), Self::ShaperError> {
         debug!(
             "Ignoring traffic-control rate request of {} kbit/s for interface {} (dry_run={})",
             bandwidth_kbit, interface, dry_run
@@ -119,11 +120,11 @@ impl Platform {
         Ok(())
     }
 
-    pub(crate) fn validate_shaper(&self, _interface: &str) -> Result<(), Infallible> {
+    fn validate_shaper(&self, _interface: &str) -> Result<(), Self::ShaperError> {
         Ok(())
     }
 
-    pub(crate) fn wire_packet_bytes(&self, _interface: &str) -> Result<Option<u32>, Infallible> {
+    fn wire_packet_bytes(&self, _interface: &str) -> Result<Option<u32>, Self::ShaperError> {
         Ok(None)
     }
 }

@@ -12,7 +12,7 @@ use tokio::{sync::watch, time};
 
 use crate::{
     metrics::{Metric, MetricsSender},
-    platform::{InterfaceStats, Platform},
+    platform::{InterfaceStats, Platform, PlatformOps},
     settings::Settings,
     time::{CLOCK_SAMPLE_INTERVAL, ClockStep, ClockTracker},
 };

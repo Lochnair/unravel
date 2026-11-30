@@ -12,7 +12,7 @@ use log::debug;
 use log::warn;
 use thiserror::Error;
 
-use crate::platform::InterfaceStats;
+use crate::platform::{InterfaceStats, PlatformOps};
 
 const ROUTE_MESSAGE_PREFIX_LEN: usize = size_of::<libc::c_ushort>() + 2;
 const SYSCTL_FETCH_ATTEMPTS: usize = 3;
@@ -46,11 +46,11 @@ pub(crate) enum MacOsInterfaceStatsError {
 #[derive(Debug, Default)]
 pub(crate) struct Platform {}
 
-impl Platform {
-    pub(crate) fn read_stats(
-        &self,
-        interface: &str,
-    ) -> Result<InterfaceStats, MacOsInterfaceStatsError> {
+impl PlatformOps for Platform {
+    type StatsError = MacOsInterfaceStatsError;
+    type ShaperError = Infallible;
+
+    fn read_stats(&self, interface: &str) -> Result<InterfaceStats, Self::StatsError> {
         let interface_name =
             CString::new(interface).map_err(MacOsInterfaceStatsError::InterfaceNameContainsNul)?;
         // SAFETY: `interface_name` is a live, NUL-terminated C string for the duration of the call.
@@ -66,12 +66,12 @@ impl Platform {
         parse_route_messages(&response, interface_index)
     }
 
-    pub(crate) fn set_rate(
+    fn set_rate(
         &self,
         interface: &str,
         bandwidth_kbit: u64,
         dry_run: bool,
-    ) -> Result<(), Infallible> {
+    ) -> Result<(), Self::ShaperError> {
         debug!(
             "Ignoring traffic-control rate request of {} kbit/s for interface {} (dry_run={})",
             bandwidth_kbit, interface, dry_run
@@ -79,11 +79,11 @@ impl Platform {
         Ok(())
     }
 
-    pub(crate) fn validate_shaper(&self, _interface: &str) -> Result<(), Infallible> {
+    fn validate_shaper(&self, _interface: &str) -> Result<(), Self::ShaperError> {
         Ok(())
     }
 
-    pub(crate) fn wire_packet_bytes(&self, _interface: &str) -> Result<Option<u32>, Infallible> {
+    fn wire_packet_bytes(&self, _interface: &str) -> Result<Option<u32>, Self::ShaperError> {
         Ok(None)
     }
 }
