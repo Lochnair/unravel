@@ -20,19 +20,30 @@ If you're coming from sqm-autorate or sqm-autorate-rust, see the [migration guid
 
 ## OpenWrt
 
-On OpenWrt 25.12, install unRAVEL from [my APK feed](https://openwrt.lochnair.net). Run these commands as root on the router.
+On OpenWrt 25.12, add [my APK feed](https://openwrt.lochnair.net). Run these commands as root on the router.
 
 ```sh
 . /etc/openwrt_release
 wget -O /etc/apk/keys/lochnair-apk.pem https://openwrt.lochnair.net/keys/lochnair-apk.pem
 echo "https://openwrt.lochnair.net/25.12/${DISTRIB_ARCH}/packages.adb" >> /etc/apk/repositories.d/customfeeds.list
 apk update
-apk add unravel
 ```
 
 If your OpenWrt release uses opkg, build the `unravel` package from the [package feed](https://github.com/Lochnair/openwrt-feeds) with a matching [OpenWrt SDK](https://openwrt.org/docs/guide-developer/toolchain/using_the_sdk) that has Rust support.
 
-Edit `/etc/config/unravel`. The package starts you off with a [sample WAN configuration](dist/openwrt/unravel.config), including reflectors. Change the interface names and base rates to match your SQM setup, then start the service.
+### Configure in LuCI
+
+For most OpenWrt setups, I'd install `luci-app-unravel`. It pulls in `unravel` and lets you configure it from the web interface.
+
+```sh
+apk add luci-app-unravel
+```
+
+Open **Network → unRAVEL → Instances** and edit `wan`. Set the interfaces and base rates to match your SQM setup, then save and apply. Use **Status** to start the service, enable it at boot and check the rates and delay.
+
+### Configure from the shell
+
+On APK-based OpenWrt, install the daemon with `apk add unravel`. Edit `/etc/config/unravel`. The package starts you off with a [sample WAN configuration](dist/openwrt/unravel.config), including reflectors. Change the interface names and base rates to match your SQM setup, then start the service.
 
 ```sh
 /etc/init.d/unravel start
@@ -44,23 +55,24 @@ Use `/etc/init.d/unravel reload` after editing the UCI configuration. If you mad
 
 ## Other Linux routers
 
-From a checkout of this repository, build with a current stable Rust toolchain and a C compiler (on Debian or Ubuntu, install `build-essential`).
+Download the archive for your router from [GitHub Releases](https://github.com/Lochnair/unravel/releases). There are builds for x86-64, 64-bit ARM and 32-bit ARMv7 with hardware floating point. Extract the archive, then run these commands from the extracted directory.
 
 ```sh
-cargo build --release --locked
-sudo install -m 755 target/release/unravel /usr/sbin/unravel
+sudo install -m 755 unravel /usr/sbin/unravel
 sudo mkdir -p /etc/unravel
-sudo install -m 644 dist/unravel.toml /etc/unravel/wan.toml
+sudo install -m 644 unravel.toml /etc/unravel/wan.toml
 ```
 
-Edit the interfaces and base rates in the [example TOML configuration](dist/unravel.toml) you just copied. Pass the instance name and config path when you check it and when you run it. Run the daemon as root so it can send probes and change CAKE's rates.
+Edit the interfaces and base rates in `/etc/unravel/wan.toml`. Pass the instance name and config path when you check it and when you run it. Run the daemon as root so it can send probes and change CAKE's rates.
 
 ```sh
 /usr/sbin/unravel --instance wan --config /etc/unravel/wan.toml --check-config
 sudo /usr/sbin/unravel --instance wan --config /etc/unravel/wan.toml
 ```
 
-JSON works in every build. TOML is included in the default Cargo build. Run `unravel --config-schema` for the settings and their defaults.
+JSON works in every build. The release binaries and default Cargo build also read TOML. Run `unravel --config-schema` for the settings and their defaults.
+
+If you want to build from source, run `cargo build --release --locked` with a current stable Rust toolchain and a C compiler. The binary is at `target/release/unravel` and the [example configuration](dist/unravel.toml) is in `dist/`.
 
 ## Setting your rates
 

@@ -10,7 +10,7 @@ Stop the old autorate process and disable its service at boot before starting un
 
 ## Copy your settings
 
-Install `unravel` using the [README](README.md), then start with the shipped [OpenWrt configuration](dist/openwrt/unravel.config) or [TOML example](dist/unravel.toml).
+Install `unravel` using the [README](README.md). On OpenWrt, you can enter your old settings in [LuCI](README.md#configure-in-luci) or edit the shipped [OpenWrt configuration](dist/openwrt/unravel.config). On other Linux routers, start with the [TOML example](dist/unravel.toml).
 
 | What to carry over | OpenWrt | TOML |
 | --- | --- | --- |
@@ -41,6 +41,6 @@ In UCI, put `list files '/etc/unravel/reflectors.json'` in the WAN's `config ref
 
 ## Check it before shaping traffic
 
-Try the new setup in dry run first. Set `option dry_run '1'` in the UCI instance section or `dry_run = true` at the top of the TOML file. Start it as shown in the [README](README.md) and check that it finds your shapers and gets replies from the reflectors. Once it's working, turn dry run off and reload the OpenWrt service or restart the standalone process.
+Try the new setup in dry run first. Turn on **Dry run** in the instance's **General** tab in LuCI, set `option dry_run '1'` in UCI or set `dry_run = true` at the top of the TOML file. Start it as shown in the [README](README.md) and check that it finds your shapers and gets replies from the reflectors. Once it's working, turn dry run off and apply the change in LuCI, reload the OpenWrt service from the shell or restart the standalone process.
 
 If you read the old CSV files from a script, point it at `/tmp/unravel/wan/stats.csv` and `/tmp/unravel/wan/speedhist.csv` (substitute your instance name). Set `folder` in the output section if you want a different parent directory.

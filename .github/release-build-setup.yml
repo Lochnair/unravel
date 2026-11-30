@@ -1,0 +1,10 @@
+- name: Install ARMv7 cross compiler
+  if: ${{ contains(matrix.targets, 'armv7-unknown-linux-musleabihf') }}
+  shell: bash
+  run: |
+    zig_venv="$RUNNER_TEMP/armv7-zig"
+    python3 -m venv "$zig_venv"
+    "$zig_venv/bin/python" -m pip install cargo-zigbuild==0.24.1 ziglang==0.17.1
+    zig_path=$("$zig_venv/bin/python" -c 'from pathlib import Path; import ziglang; print(Path(ziglang.__file__).with_name("zig"))')
+    echo "$zig_venv/bin" >> "$GITHUB_PATH"
+    echo "CARGO_ZIGBUILD_ZIG_PATH=$zig_path" >> "$GITHUB_ENV"
