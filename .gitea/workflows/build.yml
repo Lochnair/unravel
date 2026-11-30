@@ -15,8 +15,63 @@ env:
   CARGO_PROFILE_RELEASE_STRIP: none
 
 jobs:
+  prepare-cross:
+    name: Prepare cross
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      CROSS_REPOSITORY: https://github.com/cross-rs/cross.git
+    steps:
+      - name: Resolve cross revision
+        id: cross
+        run: |
+          source /etc/os-release
+          revision=$(git ls-remote --exit-code "$CROSS_REPOSITORY" HEAD | cut -f1)
+          echo "cross revision: $revision"
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+          echo "distro=${ID}-${VERSION_ID}" >> "$GITHUB_OUTPUT"
+          echo "CROSS_ARCHIVE=$RUNNER_TEMP/cross-tools.tar.gz" >> "$GITHUB_ENV"
+
+      - name: Cache cross binaries
+        id: cross-cache
+        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ${{ env.CROSS_ARCHIVE }}
+          key: cross-${{ steps.cross.outputs.distro }}-${{ runner.arch }}-${{ steps.cross.outputs.revision }}
+
+      - name: Install stable Rust toolchain
+        if: steps.cross-cache.outputs.cache-hit != 'true'
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2
+        with:
+          toolchain: stable
+          cache: false
+          build-warnings: warn
+
+      - name: Build and package cross
+        if: steps.cross-cache.outputs.cache-hit != 'true'
+        env:
+          CROSS_REVISION: ${{ steps.cross.outputs.revision }}
+        run: |
+          install_dir="$RUNNER_TEMP/cross-install"
+          cargo +stable install cross --git "$CROSS_REPOSITORY" \
+            --rev "$CROSS_REVISION" --locked --root "$install_dir"
+          tar -czf "$CROSS_ARCHIVE" -C "$install_dir/bin" cross cross-util
+
+      - name: Upload cross binaries
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cross-tools
+          path: ${{ env.CROSS_ARCHIVE }}
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+
   build:
     name: Build (${{ matrix.target }})
+    needs: prepare-cross
     runs-on: ubuntu-latest
     # Each target builds the release binary up to five times.
     timeout-minutes: 120
@@ -47,11 +102,14 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - name: Configure Rust directories
+      - name: Configure build directories
         # Cross remote's symlink traversal skips hidden directories under /root.
         run: |
-          echo "CARGO_HOME=$RUNNER_TEMP/cargo" >> "$GITHUB_ENV"
-          echo "RUSTUP_HOME=$RUNNER_TEMP/rustup" >> "$GITHUB_ENV"
+          {
+            echo "CARGO_HOME=$RUNNER_TEMP/cargo"
+            echo "RUSTUP_HOME=$RUNNER_TEMP/rustup"
+            echo "CROSS_ARTIFACT_DIR=$RUNNER_TEMP/cross-tools"
+          } >> "$GITHUB_ENV"
           echo "$RUNNER_TEMP/cargo/bin" >> "$GITHUB_PATH"
 
       - name: Install standard Rust toolchain
@@ -67,11 +125,18 @@ jobs:
             --profile minimal \
             --component rust-src
 
+      - name: Download cross binaries
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: cross-tools
+          path: ${{ env.CROSS_ARTIFACT_DIR }}
+
       - name: Install cross and binary tools
         run: |
+          mkdir -p "$CARGO_HOME/bin"
+          tar -xzf "$CROSS_ARTIFACT_DIR/cross-tools.tar.gz" -C "$CARGO_HOME/bin"
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends binutils llvm
-          cargo install --git https://github.com/cross-rs/cross --locked cross
           echo "RUST_TARGET=${TARGET%-*}-unknown-linux-${TARGET#*-}" >> "$GITHUB_ENV"
 
       - name: Build, verify, package, and compare
