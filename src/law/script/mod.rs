@@ -105,8 +105,10 @@ pub(super) struct ScriptCtx<'a> {
 }
 
 impl ScriptCtx<'_> {
-    pub fn set_rate(&self, direction: &str, rate_kbps: f64) -> anyhow::Result<()> {
-        self.law.set_rate(parse_direction(direction)?, rate_kbps)
+    pub async fn set_rate(&self, direction: &str, rate_kbps: f64) -> anyhow::Result<()> {
+        self.law
+            .set_rate(parse_direction(direction)?, rate_kbps)
+            .await
     }
 
     pub fn report_delay(

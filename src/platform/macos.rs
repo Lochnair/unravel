@@ -50,7 +50,7 @@ impl PlatformOps for Platform {
     type StatsError = MacOsInterfaceStatsError;
     type ShaperError = Infallible;
 
-    fn read_stats(&self, interface: &str) -> Result<InterfaceStats, Self::StatsError> {
+    async fn read_stats(&self, interface: &str) -> Result<InterfaceStats, Self::StatsError> {
         let interface_name =
             CString::new(interface).map_err(MacOsInterfaceStatsError::InterfaceNameContainsNul)?;
         // SAFETY: `interface_name` is a live, NUL-terminated C string for the duration of the call.
@@ -66,7 +66,7 @@ impl PlatformOps for Platform {
         parse_route_messages(&response, interface_index)
     }
 
-    fn set_rate(
+    async fn set_rate(
         &self,
         interface: &str,
         bandwidth_kbit: u64,
@@ -79,11 +79,11 @@ impl PlatformOps for Platform {
         Ok(())
     }
 
-    fn validate_shaper(&self, _interface: &str) -> Result<(), Self::ShaperError> {
+    async fn validate_shaper(&self, _interface: &str) -> Result<(), Self::ShaperError> {
         Ok(())
     }
 
-    fn wire_packet_bytes(&self, _interface: &str) -> Result<Option<u32>, Self::ShaperError> {
+    async fn wire_packet_bytes(&self, _interface: &str) -> Result<Option<u32>, Self::ShaperError> {
         Ok(None)
     }
 }

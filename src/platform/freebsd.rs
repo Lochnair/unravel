@@ -49,7 +49,7 @@ impl PlatformOps for Platform {
     type StatsError = FreeBsdInterfaceStatsError;
     type ShaperError = Infallible;
 
-    fn read_stats(&self, interface: &str) -> Result<InterfaceStats, Self::StatsError> {
+    async fn read_stats(&self, interface: &str) -> Result<InterfaceStats, Self::StatsError> {
         let interface_name = CString::new(interface)
             .map_err(FreeBsdInterfaceStatsError::InterfaceNameContainsNul)?;
         let interface_index = unsafe { libc::if_nametoindex(interface_name.as_ptr()) };
@@ -107,7 +107,7 @@ impl PlatformOps for Platform {
         })
     }
 
-    fn set_rate(
+    async fn set_rate(
         &self,
         interface: &str,
         bandwidth_kbit: u64,
@@ -120,11 +120,11 @@ impl PlatformOps for Platform {
         Ok(())
     }
 
-    fn validate_shaper(&self, _interface: &str) -> Result<(), Self::ShaperError> {
+    async fn validate_shaper(&self, _interface: &str) -> Result<(), Self::ShaperError> {
         Ok(())
     }
 
-    fn wire_packet_bytes(&self, _interface: &str) -> Result<Option<u32>, Self::ShaperError> {
+    async fn wire_packet_bytes(&self, _interface: &str) -> Result<Option<u32>, Self::ShaperError> {
         Ok(None)
     }
 }

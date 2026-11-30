@@ -233,9 +233,11 @@ impl UserData for LawContext {
         methods.add_method(
             "set_rate",
             |_, law, (direction, kbps): (BorrowedStr, f64)| {
-                ctx(law)
-                    .set_rate(&direction, kbps)
-                    .map_err(mlua::Error::external)
+                // Keep the result synchronous for Lua 5.1, including calls inside pcall.
+                tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(ctx(law).set_rate(&direction, kbps))
+                })
+                .map_err(mlua::Error::external)
             },
         );
         methods.add_method(

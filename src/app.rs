@@ -118,7 +118,7 @@ impl App {
         .into_iter()
         .flatten()
         {
-            platform.validate_shaper(interface)?;
+            platform.validate_shaper(interface).await?;
         }
 
         let folder = Path::new(settings.output.folder.trim()).join(instance);
@@ -166,13 +166,16 @@ impl App {
             (MetricsSender::disabled(), None)
         };
 
-        let runtime = Arc::new(Runtime::new(
-            platform,
-            settings.clone(),
-            cadence.traffic,
-            traffic_tx,
-            metrics.clone(),
-        )?);
+        let runtime = Arc::new(
+            Runtime::new(
+                platform,
+                settings.clone(),
+                cadence.traffic,
+                traffic_tx,
+                metrics.clone(),
+            )
+            .await?,
+        );
 
         let engine = MeasurementEngine::new(
             &settings.network,
@@ -278,6 +281,7 @@ impl App {
                     info!("Requesting minimum {direction:?} shaper rate: {rate}");
                     runtime
                         .set_rate(direction, rate)
+                        .await
                         .with_context(|| format!("Initializing {direction:?} shaping"))?;
                 }
                 info!("Sleeping for 2 seconds to give the shaper a chance to control existing bloat");
@@ -365,7 +369,7 @@ async fn shutdown(
 
     if restore_required {
         info!("Restoring shapers to configured base rates");
-        if let Err(error) = runtime.restore_shaper() {
+        if let Err(error) = runtime.restore_shaper().await {
             failures.push(format!("Restoring shapers: {error:#}"));
         }
     }

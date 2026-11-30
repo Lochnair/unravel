@@ -3,12 +3,12 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use std::io;
-use std::sync::Mutex;
 
 use log::info;
 use netlink_bindings::{consts, rt_link, tc};
-use netlink_socket2::NetlinkSocket;
+use netlink_socket2::tokio::NetlinkSocket;
 use thiserror::Error;
+use tokio::sync::Mutex;
 
 use crate::platform::{InterfaceStats, PlatformOps};
 
@@ -36,9 +36,6 @@ pub(crate) enum NetlinkError {
 
     #[error("Couldn't find interface statistics: `{0}`")]
     NoInterfaceStatsFound(String),
-
-    #[error("Netlink socket lock poisoned")]
-    SocketPoisoned,
 }
 
 #[derive(Default)]
@@ -48,8 +45,11 @@ pub(crate) struct Platform {
 }
 
 impl Platform {
-    fn root_qdisc(socket: &mut NetlinkSocket, interface: &str) -> Result<CakeQdisc, NetlinkError> {
-        let ifindex = Self::find_interface(socket, interface)?;
+    async fn root_qdisc(
+        socket: &mut NetlinkSocket,
+        interface: &str,
+    ) -> Result<CakeQdisc, NetlinkError> {
+        let ifindex = Self::find_interface(socket, interface).await?;
         let mut header = tc::Tcmsg::new();
         header.ifindex = ifindex;
         header.parent = TC_H_ROOT;
@@ -58,8 +58,8 @@ impl Platform {
             .set_flags(consts::NLM_F_ECHO as u16)
             .op_getqdisc_do(&header);
 
-        let mut iter = socket.request(&request)?;
-        let (header, attrs) = iter.recv_one()?;
+        let mut iter = socket.request(&request).await?;
+        let (header, attrs) = iter.recv_one().await?;
         if attrs.get_kind().is_ok_and(|kind| kind == c"cake") {
             // A zero handle can let even a change-only request replace another kind.
             if header.handle == 0 {
@@ -83,26 +83,31 @@ impl Platform {
         }
     }
 
-    fn link_mtu(socket: &mut NetlinkSocket, interface: &str) -> Result<u32, NetlinkError> {
+    async fn link_mtu(socket: &mut NetlinkSocket, interface: &str) -> Result<u32, NetlinkError> {
         let mut request = rt_link::Request::new().op_getlink_do(&Default::default());
         request.encode().push_ifname_bytes(interface.as_bytes());
 
-        let mut iter = socket.request(&request)?;
+        let mut iter = socket.request(&request).await?;
         let (_, attrs) = iter
             .recv_one()
+            .await
             .map_err(|_| NetlinkError::InterfaceNotFound(interface.to_string()))?;
         attrs
             .get_mtu()
             .map_err(|_| NetlinkError::InterfaceNotFound(interface.to_string()))
     }
 
-    fn find_interface(socket: &mut NetlinkSocket, interface: &str) -> Result<i32, NetlinkError> {
+    async fn find_interface(
+        socket: &mut NetlinkSocket,
+        interface: &str,
+    ) -> Result<i32, NetlinkError> {
         let mut request = rt_link::Request::new().op_getlink_do(&Default::default());
         request.encode().push_ifname_bytes(interface.as_bytes());
 
-        let mut iter = socket.request(&request)?;
+        let mut iter = socket.request(&request).await?;
         let (header, _) = iter
             .recv_one()
+            .await
             .map_err(|_| NetlinkError::InterfaceNotFound(interface.to_string()))?;
         Ok(header.ifi_index)
     }
@@ -112,19 +117,16 @@ impl PlatformOps for Platform {
     type StatsError = NetlinkError;
     type ShaperError = NetlinkError;
 
-    fn read_stats(&self, interface: &str) -> Result<InterfaceStats, Self::StatsError> {
-        let mut socket = self
-            .stats_socket
-            .lock()
-            .map_err(|_| NetlinkError::SocketPoisoned)?;
+    async fn read_stats(&self, interface: &str) -> Result<InterfaceStats, Self::StatsError> {
+        let mut socket = self.stats_socket.lock().await;
         let mut request = rt_link::Request::new().op_getlink_do(&Default::default());
         request
             .encode()
             .push_ifname_bytes(interface.as_bytes())
             .push_ext_mask(1 /* RTEXT_FILTER_VF */);
 
-        let mut iter = socket.request(&request)?;
-        while let Some(reply) = iter.recv() {
+        let mut iter = socket.request(&request).await?;
+        while let Some(reply) = iter.recv().await {
             let (_, attrs) = reply?;
             if let Ok(stats) = attrs.get_stats64() {
                 return Ok(InterfaceStats {
@@ -137,28 +139,22 @@ impl PlatformOps for Platform {
         Err(NetlinkError::NoInterfaceStatsFound(interface.to_string()))
     }
 
-    fn validate_shaper(&self, interface: &str) -> Result<(), Self::ShaperError> {
-        let mut socket = self
-            .shaper_socket
-            .lock()
-            .map_err(|_| NetlinkError::SocketPoisoned)?;
-        Self::root_qdisc(&mut socket, interface)?;
+    async fn validate_shaper(&self, interface: &str) -> Result<(), Self::ShaperError> {
+        let mut socket = self.shaper_socket.lock().await;
+        Self::root_qdisc(&mut socket, interface).await?;
         Ok(())
     }
 
     /// The largest packet CAKE puts on the wire: the MTU plus CAKE's
     /// overhead, rounded up to whole ATM cells or PTM blocks as CAKE does.
-    fn wire_packet_bytes(&self, interface: &str) -> Result<Option<u32>, Self::ShaperError> {
-        let mut socket = self
-            .shaper_socket
-            .lock()
-            .map_err(|_| NetlinkError::SocketPoisoned)?;
-        let qdisc = Self::root_qdisc(&mut socket, interface)?;
-        let mtu = Self::link_mtu(&mut socket, interface)?;
+    async fn wire_packet_bytes(&self, interface: &str) -> Result<Option<u32>, Self::ShaperError> {
+        let mut socket = self.shaper_socket.lock().await;
+        let qdisc = Self::root_qdisc(&mut socket, interface).await?;
+        let mtu = Self::link_mtu(&mut socket, interface).await?;
         Ok(Some(wire_bytes(mtu, qdisc.framing, qdisc.overhead)))
     }
 
-    fn set_rate(
+    async fn set_rate(
         &self,
         interface: &str,
         bandwidth_kbit: u64,
@@ -166,11 +162,8 @@ impl PlatformOps for Platform {
     ) -> Result<(), Self::ShaperError> {
         // Hold the lock through lookup and acknowledgement so requests sharing this socket
         // cannot consume each other's replies.
-        let mut socket = self
-            .shaper_socket
-            .lock()
-            .map_err(|_| NetlinkError::SocketPoisoned)?;
-        let qdisc = Self::root_qdisc(&mut socket, interface)?.header;
+        let mut socket = self.shaper_socket.lock().await;
+        let qdisc = Self::root_qdisc(&mut socket, interface).await?.header;
 
         if dry_run {
             info!(
@@ -194,8 +187,8 @@ impl PlatformOps for Platform {
             .push_base_rate64(bandwidth)
             .end_nested();
 
-        let mut iter = socket.request(&request)?;
-        iter.recv_ack()?;
+        let mut iter = socket.request(&request).await?;
+        iter.recv_ack().await?;
 
         Ok(())
     }

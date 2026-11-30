@@ -367,7 +367,7 @@ impl Law for SqmaLaw {
                     if let Some(step) = step {
                         warn!("SQMA resetting after local clock step of {:.3}s detected {:?} ago",
                             step.delta_secs, step.detected_at.elapsed());
-                        self.recover_after_clock_step(&ctx)?;
+                        self.recover_after_clock_step(&ctx).await?;
                     }
                 }
 
@@ -497,14 +497,14 @@ impl SqmaLaw {
         }
     }
 
-    fn recover_after_clock_step(&mut self, ctx: &LawContext) -> anyhow::Result<()> {
+    async fn recover_after_clock_step(&mut self, ctx: &LawContext) -> anyhow::Result<()> {
         self.reflectors.clear();
         for (direction, state) in [
             (Direction::Download, self.download.as_mut()),
             (Direction::Upload, self.upload.as_mut()),
         ] {
             if let Some(shaper) = ctx.shaper(direction) {
-                ctx.set_rate(direction, shaper.min_kbps)?;
+                ctx.set_rate(direction, shaper.min_kbps).await?;
                 if let Some(state) = state {
                     state.current_kbps = shaper.min_kbps;
                 }
@@ -530,7 +530,7 @@ impl SqmaLaw {
                 (shaper.base_kbps * 0.6).max(shaper.min_kbps)
             };
 
-            ctx.set_rate(Direction::Download, initial)?;
+            ctx.set_rate(Direction::Download, initial).await?;
 
             let mut state = RateState::new(shaper.base_kbps, size, &mut self.rng);
             state.current_kbps = initial;
@@ -547,7 +547,7 @@ impl SqmaLaw {
                 (shaper.base_kbps * 0.6).max(shaper.min_kbps)
             };
 
-            ctx.set_rate(Direction::Upload, initial)?;
+            ctx.set_rate(Direction::Upload, initial).await?;
 
             let mut state = RateState::new(shaper.base_kbps, size, &mut self.rng);
             state.current_kbps = initial;
@@ -617,7 +617,7 @@ impl SqmaLaw {
                     continue;
                 };
 
-                ctx.set_rate(direction, shaper.min_kbps)?;
+                ctx.set_rate(direction, shaper.min_kbps).await?;
                 state.current_kbps = shaper.min_kbps;
             }
 
@@ -679,7 +679,7 @@ impl SqmaLaw {
             );
 
             if next != state.current_kbps {
-                ctx.set_rate(direction, next)?;
+                ctx.set_rate(direction, next).await?;
                 state.current_kbps = next;
             }
 

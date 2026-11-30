@@ -60,8 +60,8 @@ impl LawContext {
         &self.store
     }
 
-    pub fn set_rate(&self, direction: Direction, rate_kbps: f64) -> anyhow::Result<()> {
-        self.runtime.set_rate(direction, rate_kbps)
+    pub async fn set_rate(&self, direction: Direction, rate_kbps: f64) -> anyhow::Result<()> {
+        self.runtime.set_rate(direction, rate_kbps).await
     }
 
     /// Shows `delay_ms` above the law's baseline, and the threshold it

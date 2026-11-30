@@ -41,7 +41,7 @@ version = "0.4"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 netlink-bindings = { version = "0.3.5", features = ["rt-link", "tc"] }
-netlink-socket2 = { version = "0.3.5" }
+netlink-socket2 = { version = "0.3.5", features = ["tokio"] }
 
 [target.'cfg(unix)'.dependencies]
 tokio-ubus = { git = "https://github.com/Lochnair/tokio-ubus", rev = "cc6faef809a92fd80a76d0d6897773811b61e4a2", optional = true }

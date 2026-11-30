@@ -12,13 +12,13 @@ pub(crate) trait PlatformOps {
     type StatsError: std::error::Error;
     type ShaperError: std::error::Error;
 
-    fn read_stats(&self, interface: &str) -> Result<InterfaceStats, Self::StatsError>;
+    async fn read_stats(&self, interface: &str) -> Result<InterfaceStats, Self::StatsError>;
 
-    fn validate_shaper(&self, interface: &str) -> Result<(), Self::ShaperError>;
+    async fn validate_shaper(&self, interface: &str) -> Result<(), Self::ShaperError>;
 
-    fn wire_packet_bytes(&self, interface: &str) -> Result<Option<u32>, Self::ShaperError>;
+    async fn wire_packet_bytes(&self, interface: &str) -> Result<Option<u32>, Self::ShaperError>;
 
-    fn set_rate(
+    async fn set_rate(
         &self,
         interface: &str,
         bandwidth_kbit: u64,
