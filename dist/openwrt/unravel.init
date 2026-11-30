@@ -10,6 +10,8 @@ CONVERTER=/usr/libexec/unravel-uci.uc
 UCI_FILE=/etc/config/unravel
 RUNDIR=/var/run/unravel-config
 
+extra_command check "[instance] Check the committed configuration without applying it"
+
 service_triggers() {
     procd_add_reload_trigger unravel
 }
@@ -107,6 +109,48 @@ apply_config() (
             rm -f "$target" || exit 1
         fi
     done
+)
+
+# Converts the committed UCI file into a private directory and checks every
+# enabled instance, or only the named one. Running instances are left alone.
+check() (
+    local only="$1" stage instance syslog found=0 failed=0
+
+    case "$only" in
+        *[!a-zA-Z0-9_]*)
+            echo "unravel: invalid instance name: $only" >&2
+            exit 1
+            ;;
+    esac
+    cd / || exit 1
+    umask 077
+    stage=$(mktemp -d /tmp/unravel-check.XXXXXX) || exit 1
+    trap 'rm -rf "$stage"' EXIT
+    trap 'exit 1' HUP INT TERM
+
+    "$CONVERTER" "$UCI_FILE" "$stage" "$PROG" > "$stage/manifest" || exit 1
+    while IFS=' ' read -r instance syslog; do
+        case "$instance" in ''|*[!a-zA-Z0-9_]*) exit 1 ;; esac
+        [ -z "$only" ] || [ "$instance" = "$only" ] || continue
+        found=1
+        if /usr/bin/env -i "$PROG" --instance "$instance" \
+            --config "$stage/$instance.json" --check-config; then
+            echo "unravel: instance $instance: OK"
+        else
+            echo "unravel: instance $instance: configuration check failed" >&2
+            failed=1
+        fi
+    done < "$stage/manifest"
+
+    if [ "$found" = 0 ]; then
+        if [ -n "$only" ]; then
+            echo "unravel: no enabled instance named $only" >&2
+        else
+            echo 'unravel: no enabled instances' >&2
+        fi
+        exit 1
+    fi
+    exit "$failed"
 )
 
 start_service() {

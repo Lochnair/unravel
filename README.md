@@ -51,7 +51,7 @@ On APK-based OpenWrt, install the daemon with `apk add unravel`. Edit `/etc/conf
 ubus call unravel.wan status
 ```
 
-Use `/etc/init.d/unravel reload` after editing the UCI configuration. If you made the changes with `uci set`, run `uci commit unravel` first. Restart the service if you edit a referenced reflector pool or Lua script in place.
+Use `/etc/init.d/unravel reload` after editing the UCI configuration. If you made the changes with `uci set`, run `uci commit unravel` first. To check the committed configuration without applying it, run `/etc/init.d/unravel check`, or `/etc/init.d/unravel check wan` for one instance. Restart the service if you edit a referenced reflector pool or Lua script in place.
 
 Besides `status`, each instance has `history` and `reflectors` methods on ubus. The [ubus reference](docs/ubus.md) covers what they return.
 
