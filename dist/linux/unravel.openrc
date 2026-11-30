@@ -1,0 +1,36 @@
+#!/sbin/openrc-run
+# SPDX-License-Identifier: MPL-2.0
+# shellcheck shell=ash disable=SC2034
+
+description="unRAVEL CAKE autorate"
+command=/usr/sbin/unravel
+directory=/
+supervisor=supervise-daemon
+respawn_delay=5
+respawn_max=3
+respawn_period=60
+retry="TERM/15/KILL/5"
+output_logger="logger -t ${RC_SVCNAME}"
+error_logger="$output_logger"
+
+depend() {
+    need net
+}
+
+start_pre() {
+    local instance=wan
+    case "$RC_SVCNAME" in
+        unravel.*) instance=${RC_SVCNAME#unravel.} ;;
+    esac
+    case "$instance" in
+        ''|*[!a-zA-Z0-9_]*)
+            eerror "Invalid unRAVEL instance name: $instance"
+            return 1
+            ;;
+    esac
+
+    local config="/etc/unravel/$instance.toml"
+    command_args="--instance $instance --config $config"
+    cd "$directory" || return 1
+    "$command" --instance "$instance" --config "$config" --check-config
+}

@@ -1,0 +1,52 @@
+# SPDX-License-Identifier: MPL-2.0
+name: unravel
+arch: ${PACKAGE_ARCH}
+platform: linux
+version: ${PACKAGE_VERSION}
+release: "1"
+section: net
+priority: optional
+maintainer: Nils Andreas Svee <contact@lochnair.net>
+description: Adjust CAKE shaping rates as link capacity changes.
+homepage: https://github.com/Lochnair/unravel
+license: MPL-2.0
+
+rpm:
+  buildhost: github-actions
+
+overrides:
+  apk:
+    depends:
+      - openrc
+
+contents:
+  - src: unravel
+    dst: /usr/sbin/unravel
+    file_info:
+      mode: 0755
+  - src: unravel.toml
+    dst: /etc/unravel/wan.toml
+    type: config|noreplace
+  - src: laws/cake.lua
+    dst: /usr/share/unravel/laws/cake.lua
+  - src: LICENSE
+    dst: /usr/share/doc/unravel/copyright
+    packager: deb
+  - src: LICENSE
+    dst: /usr/share/licenses/unravel/LICENSE
+    type: license
+    packager: rpm
+  - src: LICENSE
+    dst: /usr/share/licenses/unravel/LICENSE
+    packager: apk
+  - src: unravel@.service
+    dst: /usr/lib/systemd/system/unravel@.service
+    packager: deb
+  - src: unravel@.service
+    dst: /usr/lib/systemd/system/unravel@.service
+    packager: rpm
+  - src: unravel.openrc
+    dst: /etc/init.d/unravel
+    packager: apk
+    file_info:
+      mode: 0755

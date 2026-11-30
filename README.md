@@ -55,24 +55,9 @@ Use `/etc/init.d/unravel reload` after editing the UCI configuration. If you mad
 
 ## Other Linux routers
 
-Download the archive for your router from [GitHub Releases](https://github.com/Lochnair/unravel/releases). There are builds for x86-64, 64-bit ARM and 32-bit ARMv7 with hardware floating point. Extract the archive, then run these commands from the extracted directory.
+You'll find Debian, RPM and Alpine packages on [GitHub Releases](https://github.com/Lochnair/unravel/releases), along with plain tarballs, for x86-64, ARM64 and ARMv7. The packages include a systemd or OpenRC service. Edit `/etc/unravel/wan.toml` before you start it.
 
-```sh
-sudo install -m 755 unravel /usr/sbin/unravel
-sudo mkdir -p /etc/unravel
-sudo install -m 644 unravel.toml /etc/unravel/wan.toml
-```
-
-Edit the interfaces and base rates in `/etc/unravel/wan.toml`. Pass the instance name and config path when you check it and when you run it. Run the daemon as root so it can send probes and change CAKE's rates.
-
-```sh
-/usr/sbin/unravel --instance wan --config /etc/unravel/wan.toml --check-config
-sudo /usr/sbin/unravel --instance wan --config /etc/unravel/wan.toml
-```
-
-JSON works in every build. The release binaries and default Cargo build also read TOML. Run `unravel --config-schema` for the settings and their defaults.
-
-If you want to build from source, run `cargo build --release --locked` with a current stable Rust toolchain and a C compiler. The binary is at `target/release/unravel` and the [example configuration](dist/unravel.toml) is in `dist/`.
+If you'd rather build it yourself, run `cargo build --release --locked` with a current stable Rust toolchain and a C compiler.
 
 ## Setting your rates
 

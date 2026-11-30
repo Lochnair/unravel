@@ -11,9 +11,30 @@ targets = [
     "aarch64-unknown-linux-musl",
     "armv7-unknown-linux-musleabihf",
 ]
-include = ["dist/unravel.toml", "dist/laws", "MIGRATION.md"]
+include = [
+    "dist/unravel.toml",
+    "dist/laws",
+    "dist/linux/unravel@.service",
+    "dist/linux/unravel.openrc",
+    "MIGRATION.md",
+]
 unix-archive = ".tar.gz"
 github-build-setup = "../release-build-setup.yml"
+
+[[dist.extra-artifacts]]
+build = ["bash", "dist/linux/package.sh"]
+artifacts = [
+    "target/linux-packages/unravel-amd64.deb",
+    "target/linux-packages/unravel-arm64.deb",
+    "target/linux-packages/unravel-armhf.deb",
+    "target/linux-packages/unravel-x86_64.rpm",
+    "target/linux-packages/unravel-aarch64.rpm",
+    "target/linux-packages/unravel-armv7hl.rpm",
+    "target/linux-packages/unravel-alpine-x86_64.apk",
+    "target/linux-packages/unravel-alpine-aarch64.apk",
+    "target/linux-packages/unravel-alpine-armv7.apk",
+    "target/linux-packages/packages.sha256",
+]
 
 [dist.github-action-commits]
 "actions/checkout" = "3d3c42e5aac5ba805825da76410c181273ba90b1" # v7.0.1
