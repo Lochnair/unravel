@@ -323,6 +323,65 @@ fn rank(mut pool: Vec<RankEntry>, rng: &mut fastrand::Rng) -> Option<Source> {
     Some(pool[rng.usize(..pool.len())].source)
 }
 
+pub(crate) struct ReflectorInputs {
+    applied: watch::Receiver<AppliedState>,
+    measurements: broadcast::Receiver<MeasurementEvent>,
+}
+
+enum ReflectorEvent {
+    Measurement(MeasurementEvent),
+    Lagged(u64),
+    Applied,
+    Maintenance,
+}
+
+struct ReflectorInput {
+    event: ReflectorEvent,
+    applied: Option<AppliedState>,
+}
+
+impl ReflectorInputs {
+    pub(crate) fn new(
+        applied: watch::Receiver<AppliedState>,
+        measurements: broadcast::Receiver<MeasurementEvent>,
+    ) -> Self {
+        Self {
+            applied,
+            measurements,
+        }
+    }
+
+    fn maintenance_timer() -> tokio::time::Interval {
+        let mut timer = tokio::time::interval(Duration::from_secs(1));
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        timer
+    }
+
+    async fn next(
+        &mut self,
+        maintenance: &mut tokio::time::Interval,
+    ) -> anyhow::Result<ReflectorInput> {
+        let event = tokio::select! {
+            measurement = self.measurements.recv() => match measurement {
+                Ok(event) => ReflectorEvent::Measurement(event),
+                Err(broadcast::error::RecvError::Lagged(count)) => ReflectorEvent::Lagged(count),
+                Err(broadcast::error::RecvError::Closed) => return Err(ChannelClosed.into()),
+            },
+            changed = self.applied.changed() => {
+                changed.map_err(|_| ChannelClosed)?;
+                ReflectorEvent::Applied
+            }
+            _ = maintenance.tick() => ReflectorEvent::Maintenance,
+        };
+        // Include any newer acknowledgement already available when the event is read.
+        // A closed channel still holds its last value.
+        let applied = (matches!(event, ReflectorEvent::Applied)
+            || self.applied.has_changed().unwrap_or(true))
+        .then(|| self.applied.borrow_and_update().clone());
+        Ok(ReflectorInput { event, applied })
+    }
+}
+
 /// Selection owns desired slots and current evidence; the engine owns execution.
 pub struct ReflectorManager {
     inventory: Vec<MeasurementTarget>,
@@ -335,12 +394,10 @@ pub struct ReflectorManager {
     candidate_period: Duration,
     rng: fastrand::Rng,
     desired: watch::Sender<MeasurementPlan>,
-    applied: watch::Receiver<AppliedState>,
     /// The engine's last applied state, cloned only when it changes.
     applied_state: AppliedState,
     /// Slots changed since the plan was last published.
     unpublished: bool,
-    measurements: broadcast::Receiver<MeasurementEvent>,
     metrics: MetricsSender,
 }
 
@@ -351,8 +408,6 @@ impl ReflectorManager {
         reflectors: &ReflectorSettings,
         active_period: Duration,
         desired: watch::Sender<MeasurementPlan>,
-        applied: watch::Receiver<AppliedState>,
-        measurements: broadcast::Receiver<MeasurementEvent>,
         metrics: MetricsSender,
     ) -> anyhow::Result<Self> {
         debug_assert!(inventory.windows(2).all(|pair| pair[0] < pair[1]));
@@ -392,10 +447,8 @@ impl ReflectorManager {
             candidate_period: Duration::from_secs_f64(reflectors.candidate_period),
             rng,
             desired,
-            applied,
             applied_state: AppliedState::default(),
             unpublished: true,
-            measurements,
             metrics,
         };
         // With no evidence yet, a pass only fills the candidate slots.
@@ -569,42 +622,144 @@ impl ReflectorManager {
         Ok(())
     }
 
-    pub async fn run(mut self) -> anyhow::Result<()> {
-        let mut maintenance = tokio::time::interval(Duration::from_secs(1));
-        maintenance.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            let mut refresh = false;
-            tokio::select! {
-                event = self.measurements.recv() => match event {
-                    Ok(event) => self.observe(event),
-                    Err(broadcast::error::RecvError::Lagged(count)) => {
-                        warn!("Reflector manager missed {count} measurements");
-                        self.metrics.send(Metric::event("measurement_lag", "reflector_manager", None));
-                    }
-                    Err(broadcast::error::RecvError::Closed) => return Err(ChannelClosed.into()),
-                },
-                changed = self.applied.changed() => {
-                    changed.map_err(|_| ChannelClosed)?;
-                    refresh = true;
-                }
-                _ = maintenance.tick() => {}
+    fn handle(&mut self, input: ReflectorInput) -> anyhow::Result<()> {
+        match input.event {
+            ReflectorEvent::Measurement(event) => self.observe(event),
+            ReflectorEvent::Lagged(count) => {
+                warn!("Reflector manager missed {count} measurements");
+                self.metrics
+                    .send(Metric::event("measurement_lag", "reflector_manager", None));
             }
-            // A closed channel still holds its last value.
-            if refresh || self.applied.has_changed().unwrap_or(true) {
-                self.applied_state = self.applied.borrow_and_update().clone();
-            }
-            // Moved out for the pass, as select borrows the manager mutably.
-            let applied = std::mem::take(&mut self.applied_state);
-            let revision = self.desired.borrow().revision;
-            anyhow::ensure!(
-                applied.rejected_revision != Some(revision),
-                "engine rejected reflector plan {revision}"
-            );
-            // Evidence can arrive while a plan is pending; decisions wait for it.
-            if applied.revision == revision {
-                self.select(&applied, Instant::now())?;
-            }
+            ReflectorEvent::Applied | ReflectorEvent::Maintenance => {}
+        }
+
+        if let Some(applied) = input.applied {
             self.applied_state = applied;
         }
+        // Move the snapshot out for the pass, as select borrows the manager mutably.
+        let applied = std::mem::take(&mut self.applied_state);
+        let revision = self.desired.borrow().revision;
+        anyhow::ensure!(
+            applied.rejected_revision != Some(revision),
+            "engine rejected reflector plan {revision}"
+        );
+        // Evidence can arrive while a plan is pending; decisions wait for it.
+        if applied.revision == revision {
+            self.select(&applied, Instant::now())?;
+        }
+        self.applied_state = applied;
+        Ok(())
+    }
+
+    pub(crate) async fn run(mut self, mut inputs: ReflectorInputs) -> anyhow::Result<()> {
+        let mut maintenance = ReflectorInputs::maintenance_timer();
+        loop {
+            self.handle(inputs.next(&mut maintenance).await?)?;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Worker {
+        manager: ReflectorManager,
+        inputs: ReflectorInputs,
+        applied: watch::Sender<AppliedState>,
+        desired: watch::Receiver<MeasurementPlan>,
+        measurements: broadcast::Sender<MeasurementEvent>,
+    }
+
+    fn worker() -> Worker {
+        let period = Duration::from_secs(1);
+        let (plans, desired) = watch::channel(MeasurementPlan {
+            revision: 0,
+            active_interval: period,
+            assignments: Vec::new(),
+        });
+        let (applied, applied_rx) = watch::channel(AppliedState::default());
+        let (measurements, measurements_rx) = broadcast::channel(1);
+        let manager = ReflectorManager::new(
+            vec![MeasurementTarget::IcmpEcho {
+                endpoint: std::net::Ipv4Addr::LOCALHOST,
+            }],
+            &ReflectorSettings::default(),
+            period,
+            plans,
+            MetricsSender::disabled(),
+        )
+        .unwrap();
+        Worker {
+            manager,
+            inputs: ReflectorInputs::new(applied_rx, measurements_rx),
+            applied,
+            desired,
+            measurements,
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_plan_reaches_the_worker_supervisor() {
+        let Worker {
+            manager,
+            inputs,
+            applied,
+            desired,
+            measurements: _measurements,
+        } = worker();
+        let revision = desired.borrow().revision;
+        assert_eq!(revision, 1);
+        applied.send_replace(AppliedState {
+            rejected_revision: Some(revision),
+            ..AppliedState::default()
+        });
+        let error = tokio::time::timeout(Duration::from_secs(2), manager.run(inputs))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.to_string(), "engine rejected reflector plan 1");
+    }
+
+    #[tokio::test]
+    async fn closed_measurement_feed_keeps_the_channel_closed_error() {
+        let Worker {
+            manager,
+            inputs,
+            applied: _applied,
+            desired: _desired,
+            measurements,
+        } = worker();
+        drop(measurements);
+        let error = tokio::time::timeout(Duration::from_secs(2), manager.run(inputs))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(error.is::<ChannelClosed>(), "{error:#}");
+    }
+
+    #[tokio::test]
+    async fn cancelling_worker_releases_the_plan_sender() {
+        use std::{future::Future, task::Poll};
+
+        let Worker {
+            manager,
+            inputs,
+            applied: _applied,
+            mut desired,
+            measurements: _measurements,
+        } = worker();
+        desired.borrow_and_update();
+        {
+            let mut task = std::pin::pin!(manager.run(inputs));
+            let started = std::future::poll_fn(|cx| Poll::Ready(task.as_mut().poll(cx))).await;
+            assert!(started.is_pending());
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), desired.changed())
+                .await
+                .unwrap()
+                .is_err()
+        );
     }
 }

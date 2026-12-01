@@ -14,7 +14,7 @@ use crate::measurement::{
 };
 use crate::metrics::{Metric, Metrics, MetricsSender};
 use crate::platform::{Platform, PlatformOps};
-use crate::reflector_manager::{self, ReflectorManager};
+use crate::reflector_manager::{self, ReflectorInputs, ReflectorManager};
 use crate::runtime::{Direction, Runtime};
 use crate::settings::Settings;
 use ::log::{error, info};
@@ -35,6 +35,7 @@ struct PreparedWorkers {
     engine: MeasurementEngine,
     engine_done: watch::Sender<bool>,
     manager: ReflectorManager,
+    manager_inputs: ReflectorInputs,
     law: Box<dyn Law>,
     law_ctx: LawContext,
     #[cfg(all(feature = "ubus", unix))]
@@ -210,8 +211,6 @@ impl App {
             &settings.reflectors,
             cadence.probe,
             plan_tx,
-            applied_rx,
-            manager_measurements,
             metrics.clone(),
         )?;
 
@@ -221,6 +220,7 @@ impl App {
                 engine,
                 engine_done,
                 manager,
+                manager_inputs: ReflectorInputs::new(applied_rx, manager_measurements),
                 law,
                 law_ctx,
                 #[cfg(all(feature = "ubus", unix))]
@@ -330,6 +330,7 @@ impl PreparedWorkers {
             engine,
             engine_done,
             manager,
+            manager_inputs,
             law,
             law_ctx,
             #[cfg(all(feature = "ubus", unix))]
@@ -346,7 +347,7 @@ impl PreparedWorkers {
             ("measurement engine", result)
         });
         workers.spawn(async move { ("control law", law.run(law_ctx).await) });
-        workers.spawn(async move { ("reflector manager", manager.run().await) });
+        workers.spawn(async move { ("reflector manager", manager.run(manager_inputs).await) });
     }
 }
 
