@@ -95,7 +95,9 @@ function value(schema, raw, location) {
     case 'integer':
         return text != null && match(text, INTEGER) ? int(text) : raw;
     case 'number':
-        return text != null && match(text, NUMBER) ? +text : raw;
+        // ucode reads a leading dot, as in `.5`, as NaN.
+        return text != null && match(text, NUMBER)
+            ? +replace(text, /^(-?)\./, (dot, sign) => sign + '0.') : raw;
     case 'array':
         if (single_type(schema.items) == 'object')
             fail(location + ' is a list of tables, which UCI cannot hold; use a JSON or TOML configuration');

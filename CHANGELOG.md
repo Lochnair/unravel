@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- The binary is about 95 KiB smaller, about 37 KiB once compressed. `--config-schema` now prints a JSON Schema subset: types and choices for the built-in settings, plus the title, unit, default and bounds of each option a script declares. It no longer includes defaults or descriptions for the built-in settings.
+- A script law's `describe` now accepts an empty table, such as `x = {}` or `properties = {}`. These were rejected before.
+
 ## 0.7.0-r2 (OpenWrt)
 
 - Run `/etc/init.d/unravel check` to validate the committed UCI configuration without applying it. [Feed commit](https://github.com/Lochnair/openwrt-feeds/commit/623b98d)

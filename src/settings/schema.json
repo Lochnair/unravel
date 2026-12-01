@@ -1,0 +1,225 @@
+{
+  "properties": {
+    "dry_run": {
+      "type": "boolean"
+    },
+    "law": {
+      "properties": {
+        "name": {
+          "enum": [
+            "script",
+            "sqma"
+          ],
+          "type": "string"
+        },
+        "script": {
+          "type": "object"
+        },
+        "sqma": {
+          "properties": {
+            "download_delay_ms": {
+              "type": "number"
+            },
+            "high_load_level": {
+              "type": "number"
+            },
+            "idle_recovery_percent": {
+              "type": "number"
+            },
+            "low_load_cut_floor": {
+              "type": "number"
+            },
+            "low_load_level": {
+              "type": "number"
+            },
+            "min_change_interval": {
+              "type": "number"
+            },
+            "save_history": {
+              "type": "boolean"
+            },
+            "speed_hist_size": {
+              "type": "integer"
+            },
+            "tick_interval": {
+              "type": "number"
+            },
+            "upload_delay_ms": {
+              "type": "number"
+            }
+          },
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "network": {
+      "properties": {
+        "download_base_kbits": {
+          "type": "number"
+        },
+        "download_interface": {
+          "type": "string"
+        },
+        "download_max_percent": {
+          "type": "number"
+        },
+        "download_min_percent": {
+          "type": "number"
+        },
+        "measurement_bind_device": {
+          "type": "string"
+        },
+        "measurement_fib": {
+          "type": "integer"
+        },
+        "measurement_mark": {
+          "type": "integer"
+        },
+        "upload_base_kbits": {
+          "type": "number"
+        },
+        "upload_interface": {
+          "type": "string"
+        },
+        "upload_max_percent": {
+          "type": "number"
+        },
+        "upload_min_percent": {
+          "type": "number"
+        }
+      },
+      "type": "object"
+    },
+    "observability": {
+      "properties": {
+        "batch_size": {
+          "type": "integer"
+        },
+        "batch_timeout_ms": {
+          "type": "integer"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "export_events": {
+          "type": "boolean"
+        },
+        "export_law_metrics": {
+          "type": "boolean"
+        },
+        "export_ping_metrics": {
+          "type": "boolean"
+        },
+        "export_rate_metrics": {
+          "type": "boolean"
+        },
+        "host": {
+          "type": "string"
+        },
+        "host_tag": {
+          "type": "string"
+        },
+        "port": {
+          "type": "integer"
+        },
+        "protocol": {
+          "enum": [
+            "udp",
+            "tcp"
+          ],
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "output": {
+      "properties": {
+        "folder": {
+          "type": "string"
+        },
+        "log_level": {
+          "enum": [
+            "error",
+            "warn",
+            "info",
+            "debug",
+            "trace"
+          ],
+          "type": "string"
+        },
+        "suppress_statistics": {
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "reflectors": {
+      "properties": {
+        "candidate_period": {
+          "type": "number"
+        },
+        "entries": {
+          "items": {
+            "oneOf": [
+              {
+                "properties": {
+                  "authentication": {
+                    "type": "string"
+                  },
+                  "endpoint": {
+                    "type": "string"
+                  },
+                  "protocol": {
+                    "const": "irtt",
+                    "type": "string"
+                  }
+                },
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "endpoint": {
+                    "type": "string"
+                  },
+                  "protocol": {
+                    "const": "icmp-timestamps",
+                    "type": "string"
+                  }
+                },
+                "type": "object"
+              },
+              {
+                "properties": {
+                  "endpoint": {
+                    "type": "string"
+                  },
+                  "protocol": {
+                    "const": "icmp-echo",
+                    "type": "string"
+                  }
+                },
+                "type": "object"
+              }
+            ]
+          },
+          "type": "array"
+        },
+        "files": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "num_candidates": {
+          "type": "integer"
+        },
+        "num_reflectors": {
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    }
+  },
+  "type": "object"
+}

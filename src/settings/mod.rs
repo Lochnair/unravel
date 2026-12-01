@@ -5,11 +5,12 @@
 use crate::law::{LawKind, sqma::SqmaSettings};
 use crate::measurement::model::MeasurementTarget;
 use anyhow::Context;
-use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+mod schema;
 mod validation;
 
+pub(crate) use schema::SCHEMA;
 pub(crate) use validation::{rules, warning};
 
 pub(crate) fn valid_instance_name(name: &str) -> bool {
@@ -19,14 +20,16 @@ pub(crate) fn valid_instance_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum ObservabilityProtocol {
     Udp,
     Tcp,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum LogLevel {
     Error,
@@ -50,7 +53,8 @@ impl From<LogLevel> for log::Level {
 
 /// The configuration, read from one JSON or TOML file. Values must have their
 /// own types: frontends such as the OpenWrt converter convert theirs first.
-#[derive(Clone, Debug, Deserialize, garde::Validate, JsonSchema)]
+#[derive(Clone, Debug, Deserialize, garde::Validate)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub(crate) struct Settings {
@@ -78,7 +82,8 @@ pub(crate) struct Settings {
 
 /// `name` picks the law; each law reads its own table. SQMA's table is
 /// validated by SQMA, and a script's by the options it declares.
-#[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Default, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct LawSettings {
     pub(crate) name: LawKind,
@@ -132,18 +137,10 @@ impl Settings {
         settings.reflectors.load_files()?;
         Ok(settings)
     }
-
-    /// The configuration's JSON Schema, with subschemas inlined. It describes
-    /// types, defaults and simple bounds; validation remains authoritative.
-    pub(crate) fn json_schema() -> schemars::Schema {
-        schemars::generate::SchemaSettings::draft2020_12()
-            .with(|settings| settings.inline_subschemas = true)
-            .into_generator()
-            .into_root_schema_for::<Self>()
-    }
 }
 
-#[derive(Clone, Debug, Deserialize, garde::Validate, JsonSchema)]
+#[derive(Clone, Debug, Deserialize, garde::Validate)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub(crate) struct NetworkSettings {
@@ -213,7 +210,8 @@ impl NetworkSettings {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, garde::Validate, JsonSchema)]
+#[derive(Clone, Debug, Deserialize, garde::Validate)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub(crate) struct ReflectorSettings {
@@ -255,7 +253,8 @@ impl Default for ReflectorSettings {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, garde::Validate, JsonSchema)]
+#[derive(Clone, Debug, Deserialize, garde::Validate)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub(crate) struct OutputSettings {
@@ -277,7 +276,8 @@ impl Default for OutputSettings {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, garde::Validate, JsonSchema)]
+#[derive(Clone, Debug, Deserialize, garde::Validate)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub(crate) struct ObservabilitySettings {
