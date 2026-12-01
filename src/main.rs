@@ -7,6 +7,7 @@
 
 extern crate core;
 
+mod actors;
 mod app;
 mod diagnostics;
 mod error;

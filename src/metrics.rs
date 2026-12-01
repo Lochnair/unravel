@@ -336,6 +336,29 @@ pub struct Metrics {
     transport: Transport,
 }
 
+struct MetricsState {
+    batch: Vec<(Metric, u64)>,
+    batch_size: usize,
+    timeout: Duration,
+    deadline: tokio::sync::watch::Sender<tokio::time::Instant>,
+    tags: LineTags,
+    dropped: Arc<AtomicU32>,
+    transport: Transport,
+}
+
+struct MetricSample(Metric, u64);
+struct FlushDue;
+struct FlushMetrics;
+
+crate::actors::actor! {
+    MetricsActor, MetricsRef, MetricsMessage for MetricsState;
+    tell {
+        Record(MetricSample) => record;
+        Deadline(FlushDue) => timeout;
+    }
+    ask { Flush(FlushMetrics) -> () => finish; }
+}
+
 impl Metrics {
     pub async fn new(
         settings: Settings,
@@ -378,63 +401,86 @@ impl Metrics {
         })
     }
 
-    pub async fn run(mut self) -> anyhow::Result<()> {
-        let batch_size = self.settings.observability.batch_size;
-        let timeout = Duration::from_millis(self.settings.observability.batch_timeout_ms);
-        let tags = self.tags.clone();
-        let mut batch = Vec::with_capacity(batch_size);
-
-        let deadline = tokio::time::sleep(timeout);
-        tokio::pin!(deadline);
-        loop {
-            tokio::select! {
-                // A steady stream must not postpone the current batch deadline.
-                biased;
-                _ = &mut deadline => {
-                    self.collect_dropped(&mut batch);
-                    if !batch.is_empty() {
-                        Self::flush(&mut self.transport, &batch, &tags).await;
-                        batch.clear();
+    pub async fn run(self) -> anyhow::Result<()> {
+        let Self {
+            settings,
+            tags,
+            metrics_dropped,
+            mut metrics_rx,
+            transport,
+        } = self;
+        let batch_size = settings.observability.batch_size;
+        let timeout = Duration::from_millis(settings.observability.batch_timeout_ms);
+        let (deadline, mut next_flush) =
+            tokio::sync::watch::channel(tokio::time::Instant::now() + timeout);
+        let state = MetricsState {
+            batch: Vec::with_capacity(batch_size),
+            batch_size,
+            timeout,
+            deadline,
+            tags,
+            dropped: metrics_dropped,
+            transport,
+        };
+        let (metrics, task) = MetricsActor::spawn(state, 1).await?;
+        task.drive(async move {
+            loop {
+                let deadline = *next_flush.borrow_and_update();
+                tokio::select! {
+                    biased;
+                    _ = tokio::time::sleep_until(deadline) => {
+                        metrics.timeout(FlushDue).await?;
+                        next_flush.changed().await.map_err(|_| crate::error::ChannelClosed)?;
                     }
-                    deadline.as_mut().reset(tokio::time::Instant::now() + timeout);
-                    continue;
-                }
-                metric = self.metrics_rx.recv() => {
-                    match metric {
-                        Some(metric) => batch.push(metric),
-                        None => break,
+                    row = metrics_rx.recv() => match row {
+                        Some((metric, time)) => metrics.record(MetricSample(metric, time)).await?,
+                        None => return metrics.finish(FlushMetrics).await,
                     }
                 }
             }
+        })
+        .await
+    }
+}
 
-            // Drain only up to the batch limit; do not starve the deadline.
-            while batch.len() < batch_size {
-                match self.metrics_rx.try_recv() {
-                    Ok(metric) => batch.push(metric),
-                    Err(_) => break,
-                }
-            }
-            if batch.len() >= batch_size {
-                Self::flush(&mut self.transport, &batch, &tags).await;
-                batch.clear();
-                deadline
-                    .as_mut()
-                    .reset(tokio::time::Instant::now() + timeout);
-            }
+impl MetricsState {
+    async fn record(&mut self, MetricSample(metric, time): MetricSample) {
+        // Enforce the actual deadline even with a continuously full input.
+        if tokio::time::Instant::now() >= *self.deadline.borrow() {
+            self.flush_batch().await;
         }
+        self.batch.push((metric, time));
+        if self.batch.len() >= self.batch_size {
+            self.flush_batch().await;
+        }
+    }
 
-        self.collect_dropped(&mut batch);
-        if !batch.is_empty() {
-            Self::flush(&mut self.transport, &batch, &tags).await;
+    async fn timeout(&mut self, _: FlushDue) {
+        if tokio::time::Instant::now() >= *self.deadline.borrow() {
+            self.flush_batch().await;
         }
+    }
+
+    async fn finish(&mut self, _: FlushMetrics) -> anyhow::Result<()> {
+        self.flush_batch().await;
         Ok(())
     }
 
-    fn collect_dropped(&self, batch: &mut Vec<(Metric, u64)>) {
-        let dropped = self.metrics_dropped.swap(0, Ordering::Relaxed);
+    async fn flush_batch(&mut self) {
+        self.collect_dropped();
+        if !self.batch.is_empty() {
+            Self::flush(&mut self.transport, &self.batch, &self.tags).await;
+            self.batch.clear();
+        }
+        self.deadline
+            .send_replace(tokio::time::Instant::now() + self.timeout);
+    }
+
+    fn collect_dropped(&mut self) {
+        let dropped = self.dropped.swap(0, Ordering::Relaxed);
         if dropped > 0 {
             let ts = ClockSample::<Realtime>::now().as_nanos();
-            batch.push((Metric::Dropped { count: dropped }, ts));
+            self.batch.push((Metric::Dropped { count: dropped }, ts));
         }
     }
 
