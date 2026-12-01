@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
+mod actor;
 mod evidence;
 pub mod inventory;
 use crate::{
@@ -649,13 +650,6 @@ impl ReflectorManager {
         }
         self.applied_state = applied;
         Ok(())
-    }
-
-    pub(crate) async fn run(mut self, mut inputs: ReflectorInputs) -> anyhow::Result<()> {
-        let mut maintenance = ReflectorInputs::maintenance_timer();
-        loop {
-            self.handle(inputs.next(&mut maintenance).await?)?;
-        }
     }
 }
 
