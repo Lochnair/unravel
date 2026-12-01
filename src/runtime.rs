@@ -132,7 +132,6 @@ pub struct Runtime {
     download: Option<Shaper>,
     upload: Option<Shaper>,
     dry_run: bool,
-    metrics: MetricsSender,
 }
 
 impl Runtime {
@@ -141,7 +140,6 @@ impl Runtime {
         settings: Settings,
         sample_interval: Duration,
         traffic_tx: watch::Sender<Option<TrafficRates>>,
-        metrics: MetricsSender,
     ) -> anyhow::Result<Self> {
         let traffic_interface = settings
             .network
@@ -180,41 +178,42 @@ impl Runtime {
                 None => None,
             },
             platform,
-            metrics,
             dry_run: settings.dry_run,
         })
     }
 
-    pub(super) async fn run(self: Arc<Self>) -> anyhow::Result<()> {
-        let mut generation = 0u16;
-        let mut clock = ClockTracker::default();
-        clock.sample();
-        let mut clock_ticker = time::interval(CLOCK_SAMPLE_INTERVAL);
-        clock_ticker.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+    pub(crate) async fn start(
+        self: Arc<Self>,
+        metrics: MetricsSender,
+    ) -> anyhow::Result<(RuntimeRef, crate::actors::ActorTask)> {
+        RuntimeActor::spawn(
+            RuntimeState {
+                runtime: self,
+                metrics,
+                clock: ClockTracker::default(),
+                previous: None,
+                generation: 0,
+                restoring: false,
+            },
+            4,
+        )
+        .await
+    }
 
-        let mut previous = self
-            .platform
-            .read_stats(&self.traffic_interface)
-            .await
-            .ok()
-            .map(|stats| (Instant::now(), stats));
-
-        let mut ticker = time::interval_at(
+    pub(super) async fn sample(self: Arc<Self>, runtime: RuntimeRef) -> anyhow::Result<()> {
+        runtime.begin_sampling(BeginSampling).await?;
+        let mut clock = time::interval(CLOCK_SAMPLE_INTERVAL);
+        clock.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+        let mut traffic = time::interval_at(
             time::Instant::now() + self.sample_interval,
             self.sample_interval,
         );
-
-        ticker.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
-
+        traffic.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
-                _ = clock_ticker.tick() => {
-                    if let Some(step) = clock.sample() {
-                        warn!("Local clock stepped by {:.3} seconds", step.delta_secs);
-                        self.clock_steps_tx.send_replace(Some(step));
-                    }
-                }
-                _ = ticker.tick() => self.sample_traffic(&mut previous, &mut generation).await,
+                biased;
+                _ = clock.tick() => runtime.clock_tick(ClockTick).await?,
+                _ = traffic.tick() => runtime.traffic_tick(TrafficTick).await?,
             }
         }
     }
@@ -228,14 +227,14 @@ impl Runtime {
         receiver
     }
 
-    pub async fn restore_shaper(&self) -> anyhow::Result<()> {
+    pub async fn restore_shaper(&self, metrics: &MetricsSender) -> anyhow::Result<()> {
         let mut failures = Vec::new();
         for direction in [Direction::Download, Direction::Upload] {
             let Some(shaper) = self.shaper(direction) else {
                 continue;
             };
 
-            if let Err(e) = self.set_rate(direction, shaper.base_kbps).await {
+            if let Err(e) = self.set_rate(direction, shaper.base_kbps, metrics).await {
                 error!("Unable to restore shaper for {direction:?}: {e:?}");
                 failures.push(format!("{direction:?}: {e:#}"));
             }
@@ -249,6 +248,7 @@ impl Runtime {
         &self,
         previous: &mut Option<(Instant, InterfaceStats)>,
         generation: &mut u16,
+        metrics: &MetricsSender,
     ) {
         let stats = match self.platform.read_stats(&self.traffic_interface).await {
             Ok(stats) => stats,
@@ -299,7 +299,7 @@ impl Runtime {
             (Direction::Download, rates.rx_kbps),
             (Direction::Upload, rates.tx_kbps),
         ] {
-            self.metrics.send(Metric::traffic(direction, traffic_kbps));
+            metrics.send(Metric::traffic(direction, traffic_kbps));
         }
     }
 
@@ -324,7 +324,7 @@ impl Runtime {
 
     /// Publishes the law's delay signal for `direction`. Only status readers
     /// see it; it changes nothing about shaping.
-    pub(crate) fn report_delay(
+    fn report_delay(
         &self,
         direction: Direction,
         delay_ms: f64,
@@ -349,10 +349,11 @@ impl Runtime {
         Ok(())
     }
 
-    pub(super) async fn set_rate(
+    async fn set_rate(
         &self,
         direction: Direction,
         rate_kbps: f64,
+        metrics: &MetricsSender,
     ) -> anyhow::Result<()> {
         let shaper = self
             .shaper(direction)
@@ -386,8 +387,102 @@ impl Runtime {
             .set_rate(&shaper.interface, rate_kbps.round() as u64, self.dry_run)
             .await?;
         shaper.rate.send_replace(Some(rate_kbps));
-        self.metrics.send(Metric::rate(direction, rate_kbps));
+        metrics.send(Metric::rate(direction, rate_kbps));
 
         Ok(())
+    }
+}
+
+pub(crate) struct SetRate(pub Direction, pub f64);
+pub(crate) struct ReportDelay(pub Direction, pub f64, pub Option<f64>);
+pub(crate) struct RestoreShaping;
+pub(crate) struct BeginSampling;
+pub(crate) struct ClockTick;
+pub(crate) struct TrafficTick;
+
+struct RuntimeState {
+    runtime: Arc<Runtime>,
+    metrics: MetricsSender,
+    clock: ClockTracker,
+    previous: Option<(Instant, InterfaceStats)>,
+    generation: u16,
+    restoring: bool,
+}
+
+crate::actors::actor! {
+    pub(crate) RuntimeActor, RuntimeRef, RuntimeMessage for RuntimeState;
+    tell {
+        Clock(ClockTick) => clock_tick;
+        Traffic(TrafficTick) => traffic_tick;
+    }
+    ask {
+        Begin(BeginSampling) -> () => begin_sampling;
+        Set(SetRate) -> () => set_rate;
+        Delay(ReportDelay) -> () => report_delay;
+        Restore(RestoreShaping) -> () => restore;
+    }
+}
+
+impl RuntimeState {
+    async fn begin_sampling(&mut self, _: BeginSampling) -> anyhow::Result<()> {
+        self.clock.sample();
+        self.previous = self
+            .runtime
+            .platform
+            .read_stats(&self.runtime.traffic_interface)
+            .await
+            .ok()
+            .map(|stats| (Instant::now(), stats));
+        Ok(())
+    }
+
+    async fn clock_tick(&mut self, _: ClockTick) {
+        if let Some(step) = self.clock.sample() {
+            warn!("Local clock stepped by {:.3} seconds", step.delta_secs);
+            self.runtime.clock_steps_tx.send_replace(Some(step));
+        }
+    }
+
+    async fn traffic_tick(&mut self, _: TrafficTick) {
+        if !self.restoring {
+            self.runtime
+                .sample_traffic(&mut self.previous, &mut self.generation, &self.metrics)
+                .await;
+        }
+    }
+
+    async fn set_rate(&mut self, SetRate(direction, rate): SetRate) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.restoring, "shaper is shutting down");
+        self.runtime.set_rate(direction, rate, &self.metrics).await
+    }
+
+    async fn report_delay(
+        &mut self,
+        ReportDelay(direction, delay, threshold): ReportDelay,
+    ) -> anyhow::Result<()> {
+        self.runtime.report_delay(direction, delay, threshold)
+    }
+
+    async fn restore(&mut self, _: RestoreShaping) -> anyhow::Result<()> {
+        self.restoring = true;
+        let result = self.runtime.restore_shaper(&self.metrics).await;
+        self.metrics = MetricsSender::disabled();
+        result
+    }
+}
+
+#[cfg(test)]
+impl Runtime {
+    pub(crate) fn without_shapers() -> Arc<Self> {
+        Arc::new(Self {
+            platform: Arc::new(Platform::default()),
+            traffic_interface: String::new(),
+            sample_interval: Duration::from_secs(1),
+            traffic_tx: watch::channel(None).0,
+            clock_steps_tx: watch::channel(None).0,
+            download: None,
+            upload: None,
+            dry_run: true,
+        })
     }
 }

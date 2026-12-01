@@ -6,17 +6,17 @@ use std::sync::Arc;
 
 use super::LawStore;
 use crate::{
-    measurement::{model::MeasurementEvent, plan::AppliedState},
+    measurement::plan::AppliedState,
     metrics::MetricsSender,
-    runtime::{Direction, Runtime, Shaper, TrafficRates},
+    runtime::{Direction, ReportDelay, Runtime, RuntimeRef, SetRate, Shaper, TrafficRates},
     time::ClockStep,
 };
-use tokio::sync::{broadcast, watch};
+use tokio::sync::watch;
 
 pub struct LawContext {
-    pub measurements: broadcast::Receiver<MeasurementEvent>,
     pub metrics: MetricsSender,
     runtime: Arc<Runtime>,
+    shaper: RuntimeRef,
     pub applied: watch::Receiver<AppliedState>,
     pub traffic: watch::Receiver<Option<TrafficRates>>,
     /// Local clock discontinuities. Await `changed()` or poll `has_changed()`,
@@ -29,9 +29,9 @@ pub struct LawContext {
 
 impl LawContext {
     pub fn new(
-        measurements: broadcast::Receiver<MeasurementEvent>,
         metrics: MetricsSender,
         runtime: Arc<Runtime>,
+        shaper: RuntimeRef,
         applied: watch::Receiver<AppliedState>,
         traffic: watch::Receiver<Option<TrafficRates>>,
         num_reflectors: usize,
@@ -39,9 +39,9 @@ impl LawContext {
     ) -> Self {
         Self {
             clock_steps: runtime.clock_steps(),
-            measurements,
             metrics,
             runtime,
+            shaper,
             applied,
             traffic,
             num_reflectors,
@@ -61,18 +61,20 @@ impl LawContext {
     }
 
     pub async fn set_rate(&self, direction: Direction, rate_kbps: f64) -> anyhow::Result<()> {
-        self.runtime.set_rate(direction, rate_kbps).await
+        self.shaper.set_rate(SetRate(direction, rate_kbps)).await
     }
 
     /// Shows `delay_ms` above the law's baseline, and the threshold it
     /// reacts to, on the status page. Laws call it whenever they decide.
-    pub fn report_delay(
+    pub async fn report_delay(
         &self,
         direction: Direction,
         delay_ms: f64,
         threshold_ms: Option<f64>,
     ) -> anyhow::Result<()> {
-        self.runtime.report_delay(direction, delay_ms, threshold_ms)
+        self.shaper
+            .report_delay(ReportDelay(direction, delay_ms, threshold_ms))
+            .await
     }
 
     pub fn shaper(&self, direction: Direction) -> Option<&Shaper> {
