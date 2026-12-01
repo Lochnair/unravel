@@ -22,6 +22,7 @@ strip = "symbols"
 inherits = "release"
 
 [dependencies]
+ractor = { version = "=0.16.6", default-features = false, features = ["tokio_runtime"] }
 anyhow = "1.0"
 async-trait = "0.1.92"
 fastrand = "2"
