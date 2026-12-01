@@ -50,7 +50,11 @@ pub trait Law: Send {
     fn name(&self) -> &str;
     fn cadence(&self) -> Cadence;
 
-    async fn run(self: Box<Self>, ctx: LawContext) -> anyhow::Result<()>;
+    async fn run(
+        self: Box<Self>,
+        ctx: LawContext,
+        measurements: tokio::sync::broadcast::Receiver<crate::measurement::model::MeasurementEvent>,
+    ) -> anyhow::Result<()>;
 }
 
 pub(crate) fn build(

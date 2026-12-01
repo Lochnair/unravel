@@ -1029,7 +1029,6 @@ dependencies = [
  "anyhow",
  "async-trait",
  "fastrand",
- "futures-util",
  "garde",
  "icmp-socket2",
  "irtt-client",

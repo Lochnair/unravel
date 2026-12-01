@@ -18,7 +18,7 @@ use crate::{
 use log::{trace, warn};
 use std::{
     collections::{BTreeMap, HashSet},
-    future::{Future, poll_fn},
+    future::Future,
     pin::Pin,
     task::{Context, Poll},
     time::Instant,
@@ -45,6 +45,70 @@ pub struct MeasurementEngine {
     integrity: MeasurementIntegrity,
     clock_steps: watch::Receiver<Option<ClockStep>>,
     metrics: MetricsSender,
+}
+
+struct SocketReady;
+struct PlanChanged;
+struct ClockChanged;
+struct CloseSessions;
+
+struct EngineState {
+    engine: MeasurementEngine,
+    waker: std::task::Waker,
+}
+
+struct SocketWake(std::sync::Arc<tokio::sync::Notify>);
+
+impl std::task::Wake for SocketWake {
+    fn wake(self: std::sync::Arc<Self>) {
+        self.0.notify_one();
+    }
+
+    fn wake_by_ref(self: &std::sync::Arc<Self>) {
+        self.0.notify_one();
+    }
+}
+
+crate::actors::actor! {
+    EngineActor, EngineRef, EngineMessage for EngineState;
+    tell {}
+    ask {
+        SocketReady(SocketReady) -> () => poll;
+        PlanChanged(PlanChanged) -> () => accept_plan;
+        ClockChanged(ClockChanged) -> () => sync_clock;
+        CloseSessions(CloseSessions) -> () => close_sessions;
+    }
+}
+
+impl EngineState {
+    async fn poll(&mut self, _: SocketReady) -> anyhow::Result<()> {
+        let mut cx = Context::from_waker(&self.waker);
+        match self.engine.poll_progress(&mut cx) {
+            Poll::Ready(result) => result,
+            Poll::Pending => Ok(()),
+        }
+    }
+
+    async fn accept_plan(&mut self, _: PlanChanged) -> anyhow::Result<()> {
+        self.engine.sync_clock()?;
+        let plan = self.engine.desired.borrow_and_update().clone();
+        let revision = plan.revision;
+        if let Err(error) = self.engine.apply(plan) {
+            warn!("Rejected measurement plan {revision}: {error:#}");
+            self.engine.rejected_revision = Some(revision);
+            self.engine.publish_status();
+        }
+        Ok(())
+    }
+
+    async fn sync_clock(&mut self, _: ClockChanged) -> anyhow::Result<()> {
+        self.engine.sync_clock()
+    }
+
+    async fn close_sessions(&mut self, _: CloseSessions) -> anyhow::Result<()> {
+        self.engine.shutdown().await;
+        Ok(())
+    }
 }
 
 impl MeasurementEngine {
@@ -352,10 +416,45 @@ impl MeasurementEngine {
         }
     }
 
-    pub async fn run(mut self) -> anyhow::Result<()> {
-        let result = self.run_until_stop().await;
-        self.shutdown().await;
-        result
+    pub async fn run(self) -> anyhow::Result<()> {
+        let mut desired = self.desired.clone();
+        let mut stop = self.stop.clone();
+        let mut clock_steps = self.clock_steps.clone();
+        let ready = std::sync::Arc::new(tokio::sync::Notify::new());
+        let waker = std::task::Waker::from(std::sync::Arc::new(SocketWake(ready.clone())));
+        ready.notify_one();
+        let (engine, task) = EngineActor::spawn(
+            EngineState {
+                engine: self,
+                waker,
+            },
+            1,
+        )
+        .await?;
+        task.drive(async move {
+            let result: anyhow::Result<()> = async {
+                while !*stop.borrow() {
+                    tokio::select! {
+                        biased;
+                        changed = clock_steps.changed() => {
+                            changed.map_err(|_| ChannelClosed)?;
+                            engine.sync_clock(ClockChanged).await?;
+                        }
+                        changed = desired.changed() => {
+                            changed.map_err(|_| ChannelClosed)?;
+                            engine.accept_plan(PlanChanged).await?;
+                        }
+                        changed = stop.changed() => { changed.map_err(|_| ChannelClosed)?; }
+                        _ = ready.notified() => engine.poll(SocketReady).await?,
+                    }
+                }
+                Ok(())
+            }
+            .await;
+            let closed = engine.close_sessions(CloseSessions).await;
+            result.and(closed)
+        })
+        .await
     }
 
     fn sync_clock(&mut self) -> anyhow::Result<()> {
@@ -379,36 +478,6 @@ impl MeasurementEngine {
         Ok(())
     }
 
-    async fn run_until_stop(&mut self) -> anyhow::Result<()> {
-        let mut desired = self.desired.clone();
-        let mut stop = self.stop.clone();
-        let mut clock_steps = self.clock_steps.clone();
-        if *stop.borrow() {
-            return Ok(());
-        }
-        loop {
-            tokio::select! {
-                biased;
-                changed = clock_steps.changed() => {
-                    changed.map_err(|_| ChannelClosed)?;
-                    self.sync_clock()?;
-                },
-                changed = desired.changed() => {
-                    changed.map_err(|_| ChannelClosed)?;
-                    let plan = desired.borrow_and_update().clone();
-                    let revision = plan.revision;
-                    if let Err(error) = self.apply(plan) {
-                        warn!("Rejected measurement plan {revision}: {error:#}");
-                        self.rejected_revision = Some(revision);
-                        self.publish_status();
-                    }
-                },
-                changed = stop.changed() => { changed.map_err(|_| ChannelClosed)?; if *stop.borrow() { return Ok(()); } },
-                result = poll_fn(|cx| self.poll_progress(cx)) => { result?; },
-            }
-        }
-    }
-
     async fn shutdown(&mut self) {
         self.plan.assignments.clear();
         self.icmp_status.clear();
@@ -416,7 +485,7 @@ impl MeasurementEngine {
         #[cfg(feature = "irtt")]
         {
             self.irtt.shutdown();
-            poll_fn(|cx| {
+            std::future::poll_fn(|cx| {
                 self.irtt
                     .poll_maintenance(cx, Instant::now(), &mut Vec::new());
                 self.publish_status();

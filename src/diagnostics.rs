@@ -73,9 +73,22 @@ pub(crate) fn channel() -> (DiagnosticsSender, mpsc::Receiver<DiagnosticRecord>)
 }
 
 pub(crate) struct CsvWriter {
+    state: CsvState,
+    rx: mpsc::Receiver<DiagnosticRecord>,
+}
+
+struct CsvState {
     history: File,
     stats: File,
-    rx: mpsc::Receiver<DiagnosticRecord>,
+    last_stats_warning: Option<Instant>,
+}
+
+struct FlushCsv;
+
+crate::actors::actor! {
+    CsvActor, CsvRef, CsvMessage for CsvState;
+    tell { Record(DiagnosticRecord) => record; }
+    ask { Flush(FlushCsv) -> () => flush; }
 }
 
 impl CsvWriter {
@@ -84,31 +97,53 @@ impl CsvWriter {
     pub async fn open(folder: &Path, rx: mpsc::Receiver<DiagnosticRecord>) -> anyhow::Result<Self> {
         let history = create(&folder.join(HISTORY_FILE), HISTORY_HEADER).await?;
         let stats = create(&folder.join(STATS_FILE), STATS_HEADER).await?;
-        Ok(Self { history, stats, rx })
+        Ok(Self {
+            state: CsvState {
+                history,
+                stats,
+                last_stats_warning: None,
+            },
+            rx,
+        })
     }
 
-    pub async fn run(mut self) -> anyhow::Result<()> {
-        // A successful write must not reset the throttle for intermittent failures.
-        let mut last_stats_warning: Option<Instant> = None;
-        while let Some(record) = self.rx.recv().await {
-            if let Err(error) = self
-                .stats
-                .write_all(format_statistics(&record).as_bytes())
-                .await
-                && last_stats_warning.is_none_or(|last| last.elapsed() >= Duration::from_secs(60))
-            {
-                log::warn!("Failed to write CSV statistics: {error}");
-                last_stats_warning = Some(Instant::now());
+    pub async fn run(self) -> anyhow::Result<()> {
+        let Self { state, mut rx } = self;
+        let (csv, task) = CsvActor::spawn(state, 1).await?;
+        task.drive(async move {
+            while let Some(record) = rx.recv().await {
+                csv.record(record).await?;
             }
-            if let Some(snapshot) = &record.history
-                && let Err(error) = self
-                    .history
-                    .write_all(format_history(record.time, snapshot).as_bytes())
-                    .await
-            {
-                log::warn!("Failed to write CSV speed history: {error}");
-            }
+            csv.flush(FlushCsv).await
+        })
+        .await
+    }
+}
+
+impl CsvState {
+    async fn record(&mut self, record: DiagnosticRecord) {
+        if let Err(error) = self
+            .stats
+            .write_all(format_statistics(&record).as_bytes())
+            .await
+            && self
+                .last_stats_warning
+                .is_none_or(|last| last.elapsed() >= Duration::from_secs(60))
+        {
+            log::warn!("Failed to write CSV statistics: {error}");
+            self.last_stats_warning = Some(Instant::now());
         }
+        if let Some(snapshot) = &record.history
+            && let Err(error) = self
+                .history
+                .write_all(format_history(record.time, snapshot).as_bytes())
+                .await
+        {
+            log::warn!("Failed to write CSV speed history: {error}");
+        }
+    }
+
+    async fn flush(&mut self, _: FlushCsv) -> anyhow::Result<()> {
         if let Err(error) = self.stats.flush().await {
             log::warn!("Failed to flush CSV statistics: {error}");
         }
