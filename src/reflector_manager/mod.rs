@@ -2,7 +2,6 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
-mod actor;
 mod evidence;
 pub mod inventory;
 use crate::{
@@ -329,16 +328,26 @@ pub(crate) struct ReflectorInputs {
     measurements: broadcast::Receiver<MeasurementEvent>,
 }
 
-enum ReflectorEvent {
-    Measurement(MeasurementEvent),
-    Lagged(u64),
-    Applied,
-    Maintenance,
+struct AppliedPlanChanged;
+struct Maintenance;
+struct MeasurementLag(u64);
+
+struct ReflectorState {
+    manager: ReflectorManager,
+    applied: watch::Receiver<AppliedState>,
+    fault: crate::actors::ActorFault,
 }
 
-struct ReflectorInput {
-    event: ReflectorEvent,
-    applied: Option<AppliedState>,
+crate::actors::actor! {
+    ReflectorActor, ReflectorRef, ReflectorMessage for ReflectorState;
+    tell {
+        Measurement(MeasurementEvent) => measurement;
+        Lag(MeasurementLag) => lag;
+    }
+    ask {
+        Applied(AppliedPlanChanged) -> () => plan_changed;
+        Maintain(Maintenance) -> () => maintenance;
+    }
 }
 
 impl ReflectorInputs {
@@ -351,35 +360,38 @@ impl ReflectorInputs {
             measurements,
         }
     }
+}
 
-    fn maintenance_timer() -> tokio::time::Interval {
-        let mut timer = tokio::time::interval(Duration::from_secs(1));
-        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        timer
+impl ReflectorState {
+    async fn measurement(&mut self, event: MeasurementEvent) {
+        self.manager.observe(event);
+        let result = self.refresh(false);
+        self.fault.report(result);
     }
 
-    async fn next(
-        &mut self,
-        maintenance: &mut tokio::time::Interval,
-    ) -> anyhow::Result<ReflectorInput> {
-        let event = tokio::select! {
-            measurement = self.measurements.recv() => match measurement {
-                Ok(event) => ReflectorEvent::Measurement(event),
-                Err(broadcast::error::RecvError::Lagged(count)) => ReflectorEvent::Lagged(count),
-                Err(broadcast::error::RecvError::Closed) => return Err(ChannelClosed.into()),
-            },
-            changed = self.applied.changed() => {
-                changed.map_err(|_| ChannelClosed)?;
-                ReflectorEvent::Applied
-            }
-            _ = maintenance.tick() => ReflectorEvent::Maintenance,
-        };
-        // Include any newer acknowledgement already available when the event is read.
+    async fn lag(&mut self, MeasurementLag(count): MeasurementLag) {
+        warn!("Reflector manager missed {count} measurements");
+        self.manager
+            .metrics
+            .send(Metric::event("measurement_lag", "reflector_manager", None));
+        let result = self.refresh(false);
+        self.fault.report(result);
+    }
+
+    async fn plan_changed(&mut self, _: AppliedPlanChanged) -> anyhow::Result<()> {
+        self.refresh(true)
+    }
+
+    async fn maintenance(&mut self, _: Maintenance) -> anyhow::Result<()> {
+        self.refresh(false)
+    }
+
+    fn refresh(&mut self, changed: bool) -> anyhow::Result<()> {
         // A closed channel still holds its last value.
-        let applied = (matches!(event, ReflectorEvent::Applied)
-            || self.applied.has_changed().unwrap_or(true))
-        .then(|| self.applied.borrow_and_update().clone());
-        Ok(ReflectorInput { event, applied })
+        if changed || self.applied.has_changed().unwrap_or(true) {
+            self.manager.applied_state = self.applied.borrow_and_update().clone();
+        }
+        self.manager.evaluate()
     }
 }
 
@@ -623,20 +635,7 @@ impl ReflectorManager {
         Ok(())
     }
 
-    fn handle(&mut self, input: ReflectorInput) -> anyhow::Result<()> {
-        match input.event {
-            ReflectorEvent::Measurement(event) => self.observe(event),
-            ReflectorEvent::Lagged(count) => {
-                warn!("Reflector manager missed {count} measurements");
-                self.metrics
-                    .send(Metric::event("measurement_lag", "reflector_manager", None));
-            }
-            ReflectorEvent::Applied | ReflectorEvent::Maintenance => {}
-        }
-
-        if let Some(applied) = input.applied {
-            self.applied_state = applied;
-        }
+    fn evaluate(&mut self) -> anyhow::Result<()> {
         // Move the snapshot out for the pass, as select borrows the manager mutably.
         let applied = std::mem::take(&mut self.applied_state);
         let revision = self.desired.borrow().revision;
@@ -650,6 +649,41 @@ impl ReflectorManager {
         }
         self.applied_state = applied;
         Ok(())
+    }
+
+    pub(crate) async fn run(self, inputs: ReflectorInputs) -> anyhow::Result<()> {
+        let mut applied = inputs.applied.clone();
+        let mut measurements = inputs.measurements;
+        let (fault, mut failed) = crate::actors::ActorFault::channel();
+        let (manager, task) = ReflectorActor::spawn(
+            ReflectorState {
+                manager: self,
+                applied: inputs.applied,
+                fault,
+            },
+            1,
+        )
+        .await?;
+        let mut timer = tokio::time::interval(Duration::from_secs(1));
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        task.drive(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    error = &mut failed => return Err(error.map_err(|_| ChannelClosed)?),
+                    changed = applied.changed() => {
+                        changed.map_err(|_| ChannelClosed)?;
+                        manager.plan_changed(AppliedPlanChanged).await?;
+                    }
+                    _ = timer.tick() => manager.maintenance(Maintenance).await?,
+                    event = measurements.recv() => match event {
+                        Ok(event) => manager.measurement(event).await?,
+                        Err(broadcast::error::RecvError::Lagged(count)) => manager.lag(MeasurementLag(count)).await?,
+                        Err(broadcast::error::RecvError::Closed) => return Err(ChannelClosed.into()),
+                    }
+                }
+            }
+        }).await
     }
 }
 

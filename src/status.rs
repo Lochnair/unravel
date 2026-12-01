@@ -10,7 +10,7 @@
 use std::{
     collections::{HashMap, VecDeque},
     path::Path,
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -20,7 +20,7 @@ use tokio::{
     sync::{broadcast, broadcast::error::RecvError, watch},
     time,
 };
-use tokio_ubus::{DEFAULT_SOCKET, Object, Server, Table, Value};
+use tokio_ubus::{DEFAULT_SOCKET, Object, Server, Status as UbusStatus, Table, Value};
 
 use crate::{
     VERSION,
@@ -42,22 +42,40 @@ const HISTORY_SLOTS: usize = 300;
 const REFLECTOR_PROBES: usize = 20;
 
 pub(crate) struct Status {
-    server: Server,
-    sampler: Sampler,
+    state: State,
+    measurements: broadcast::Receiver<MeasurementEvent>,
 }
 
 struct State {
     runtime: Arc<Runtime>,
     applied: watch::Receiver<AppliedState>,
-    recorded: Arc<Mutex<Recorded>>,
+    recorded: Recorded,
     instance: String,
     law: &'static str,
     dry_run: bool,
     started: Instant,
 }
 
+struct CloseHistorySlot;
+struct GetStatus;
+struct GetHistory;
+struct GetReflectors;
+
+crate::actors::actor! {
+    StatusActor, StatusRef, StatusMessage for State;
+    tell {
+        Measure(MeasurementEvent) => measure;
+        Traffic(TrafficRates) => add_traffic;
+        Tick(CloseHistorySlot) => close_slots;
+    }
+    ask {
+        Status(GetStatus) -> Table => status;
+        History(GetHistory) -> Table => history;
+        Reflectors(GetReflectors) -> Table => reflectors;
+    }
+}
+
 impl Status {
-    /// The status object `unravel.<instance>`, or `None` without ubusd.
     pub(crate) fn new(
         runtime: Arc<Runtime>,
         applied: watch::Receiver<AppliedState>,
@@ -70,65 +88,111 @@ impl Status {
             info!("No ubus socket at {DEFAULT_SOCKET}; not publishing status");
             return None;
         }
-        let recorded = Arc::new(Mutex::new(Recorded::new(&runtime)));
-        let sampler = Sampler {
-            runtime: Arc::clone(&runtime),
-            applied: applied.clone(),
-            measurements,
-            recorded: Arc::clone(&recorded),
-        };
-        let state = Arc::new(State {
-            runtime,
-            applied,
-            recorded,
-            instance: instance.to_owned(),
-            law,
-            dry_run,
-            started: Instant::now(),
-        });
-        let object = Object::new(format!("unravel.{instance}"))
-            .method("status", {
-                let state = Arc::clone(&state);
-                move |_| {
-                    let reply = state.status();
-                    async move { Ok(Some(reply)) }
-                }
-            })
-            .method("history", {
-                let state = Arc::clone(&state);
-                move |_| {
-                    let reply = state.history();
-                    async move { Ok(Some(reply)) }
-                }
-            })
-            .method("reflectors", move |_| {
-                let reply = state.reflectors();
-                async move { Ok(Some(reply)) }
-            });
+        let recorded = Recorded::new(&runtime);
         Some(Self {
-            server: Server::new().object(object),
-            sampler,
+            state: State {
+                runtime,
+                applied,
+                recorded,
+                instance: instance.to_owned(),
+                law,
+                dry_run,
+                started: Instant::now(),
+            },
+            measurements,
         })
     }
 
     pub(crate) async fn run(self) -> anyhow::Result<()> {
-        tokio::select! {
-            result = self.server.run() => result,
-            result = self.sampler.run() => result,
-        }
+        let Self {
+            state,
+            mut measurements,
+        } = self;
+        let mut traffic = state.runtime.traffic_updates();
+        let object_name = format!("unravel.{}", state.instance);
+        let (status, task) = StatusActor::spawn(state, 1).await?;
+        let object = Object::new(object_name)
+            .method("status", {
+                let status = status.clone();
+                move |_| {
+                    let status = status.clone();
+                    async move {
+                        status
+                            .status(GetStatus)
+                            .await
+                            .map(Some)
+                            .map_err(|_| UbusStatus::SYSTEM_ERROR)
+                    }
+                }
+            })
+            .method("history", {
+                let status = status.clone();
+                move |_| {
+                    let status = status.clone();
+                    async move {
+                        status
+                            .history(GetHistory)
+                            .await
+                            .map(Some)
+                            .map_err(|_| UbusStatus::SYSTEM_ERROR)
+                    }
+                }
+            })
+            .method("reflectors", {
+                let status = status.clone();
+                move |_| {
+                    let status = status.clone();
+                    async move {
+                        status
+                            .reflectors(GetReflectors)
+                            .await
+                            .map(Some)
+                            .map_err(|_| UbusStatus::SYSTEM_ERROR)
+                    }
+                }
+            });
+        let server = Server::new().object(object);
+        let mut ticker =
+            time::interval_at(time::Instant::now() + HISTORY_INTERVAL, HISTORY_INTERVAL);
+        ticker.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
+        task.drive(async move {
+            tokio::select! {
+                result = server.run() => result,
+                result = async {
+                    loop {
+                        tokio::select! {
+                            biased;
+                            _ = ticker.tick() => status.close_slots(CloseHistorySlot).await?,
+                            changed = traffic.changed() => {
+                                changed.context("Traffic channel closed")?;
+                                let sample = *traffic.borrow_and_update();
+                                if let Some(sample) = sample {
+                                    status.add_traffic(sample).await?;
+                                }
+                            }
+                            event = measurements.recv() => match event {
+                                Ok(event) => status.measure(event).await?,
+                                Err(RecvError::Lagged(_)) => {}
+                                Err(RecvError::Closed) => return Err(ChannelClosed).context("Measurement channel closed"),
+                            },
+                        }
+                    }
+                } => result,
+            }
+        }).await
     }
 }
 
 impl State {
-    fn recorded(&self) -> std::sync::MutexGuard<'_, Recorded> {
-        // The data stays consistent slot by slot, so a panic elsewhere
-        // doesn't make it unreadable.
+    async fn measure(&mut self, event: MeasurementEvent) {
         self.recorded
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .reflectors
+            .entry(event.target.clone())
+            .or_default()
+            .record(&event);
     }
 
-    fn status(&self) -> Table {
+    async fn status(&mut self, _: GetStatus) -> anyhow::Result<Table> {
         let traffic = self.runtime.traffic();
         let reflectors = self.applied.borrow().active_targets().len();
         let mut table = Table::new()
@@ -170,11 +234,11 @@ impl State {
             }
             table.push(direction.as_str(), entry);
         }
-        table
+        Ok(table)
     }
 
-    fn history(&self) -> Table {
-        let recorded = self.recorded();
+    async fn history(&mut self, _: GetHistory) -> anyhow::Result<Table> {
+        let recorded = &self.recorded;
         let interval = i32::try_from(HISTORY_INTERVAL.as_secs()).unwrap_or(i32::MAX);
         let window = i32::try_from(HISTORY_SLOTS).map_or(i32::MAX, |n| n.saturating_mul(interval));
         let mut table = Table::new()
@@ -183,12 +247,12 @@ impl State {
         for (direction, history) in recorded.directions() {
             table.push(direction.as_str(), history.table());
         }
-        table
+        Ok(table)
     }
 
-    fn reflectors(&self) -> Table {
+    async fn reflectors(&mut self, _: GetReflectors) -> anyhow::Result<Table> {
         let applied = self.applied.borrow();
-        let recorded = self.recorded();
+        let recorded = &self.recorded;
         let now = Instant::now();
         // Active reflectors first, each group in the manager's order.
         let mut targets: Vec<_> = applied.targets.iter().collect();
@@ -212,7 +276,7 @@ impl State {
                 Value::Table(entry)
             })
             .collect::<Vec<_>>();
-        Table::new().with("reflectors", list)
+        Ok(Table::new().with("reflectors", list))
     }
 }
 
@@ -385,52 +449,10 @@ impl Probes {
     }
 }
 
-/// Records history and reflector results while the status object is up.
-struct Sampler {
-    runtime: Arc<Runtime>,
-    applied: watch::Receiver<AppliedState>,
-    measurements: broadcast::Receiver<MeasurementEvent>,
-    recorded: Arc<Mutex<Recorded>>,
-}
-
-impl Sampler {
-    async fn run(mut self) -> anyhow::Result<()> {
-        let mut traffic = self.runtime.traffic_updates();
-        let mut ticker =
-            time::interval_at(time::Instant::now() + HISTORY_INTERVAL, HISTORY_INTERVAL);
-        ticker.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
-
-        loop {
-            tokio::select! {
-                _ = ticker.tick() => self.close_slots(),
-                changed = traffic.changed() => {
-                    changed.context("Traffic channel closed")?;
-                    let sample: Option<TrafficRates> = *traffic.borrow_and_update();
-                    if let Some(sample) = sample {
-                        self.add_traffic(sample);
-                    }
-                }
-                event = self.measurements.recv() => match event {
-                    Ok(event) => self.lock().reflectors.entry(event.target.clone()).or_default().record(&event),
-                    // Lost results only thin the reflector figures.
-                    Err(RecvError::Lagged(_)) => {}
-                    Err(RecvError::Closed) => {
-                        return Err(ChannelClosed).context("Measurement channel closed");
-                    }
-                },
-            }
-        }
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, Recorded> {
-        self.recorded
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    fn close_slots(&self) {
+impl State {
+    async fn close_slots(&mut self, _: CloseHistorySlot) {
         let applied = self.applied.borrow();
-        let mut recorded = self.lock();
+        let recorded = &mut self.recorded;
         for direction in [Direction::Download, Direction::Upload] {
             let Some(shaper) = self.runtime.shaper(direction) else {
                 continue;
@@ -448,8 +470,8 @@ impl Sampler {
         });
     }
 
-    fn add_traffic(&self, sample: TrafficRates) {
-        let mut recorded = self.lock();
+    async fn add_traffic(&mut self, sample: TrafficRates) {
+        let recorded = &mut self.recorded;
         for (direction, kbps) in [
             (Direction::Download, sample.rx_kbps),
             (Direction::Upload, sample.tx_kbps),

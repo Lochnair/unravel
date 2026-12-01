@@ -10,15 +10,17 @@ use crate::error::ChannelClosed;
 use crate::law::{self, Law, LawContext, LawStore};
 use crate::measurement::{
     engine::MeasurementEngine,
+    model::MeasurementEvent,
     plan::{AppliedState, MeasurementPlan},
 };
 use crate::metrics::{Metric, Metrics, MetricsSender};
 use crate::platform::{Platform, PlatformOps};
 use crate::reflector_manager::{self, ReflectorInputs, ReflectorManager};
-use crate::runtime::{Direction, Runtime};
+use crate::runtime::{Direction, RestoreShaping, Runtime, RuntimeRef, SetRate, TrafficRates};
 use crate::settings::Settings;
 use ::log::{error, info};
 use anyhow::Context;
+use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU32;
@@ -36,10 +38,49 @@ struct PreparedWorkers {
     engine_done: watch::Sender<bool>,
     manager: ReflectorManager,
     manager_inputs: ReflectorInputs,
-    law: Box<dyn Law>,
-    law_ctx: LawContext,
+    law: PreparedLaw,
     #[cfg(all(feature = "ubus", unix))]
     status: Option<crate::status::Status>,
+}
+
+struct PreparedLaw {
+    law: Box<dyn Law>,
+    measurements: broadcast::Receiver<MeasurementEvent>,
+    applied: watch::Receiver<AppliedState>,
+    traffic: watch::Receiver<Option<TrafficRates>>,
+    num_reflectors: usize,
+    store: LawStore,
+}
+
+impl PreparedLaw {
+    async fn run(
+        self,
+        runtime: Arc<Runtime>,
+        requests: RuntimeRef,
+        metrics: MetricsSender,
+    ) -> anyhow::Result<()> {
+        let Self {
+            law,
+            measurements,
+            applied,
+            traffic,
+            num_reflectors,
+            store,
+        } = self;
+        law.run(
+            LawContext::new(
+                metrics,
+                runtime,
+                requests,
+                applied,
+                traffic,
+                num_reflectors,
+                store,
+            ),
+            measurements,
+        )
+        .await
+    }
 }
 
 pub(crate) struct App {
@@ -167,16 +208,8 @@ impl App {
             (MetricsSender::disabled(), None)
         };
 
-        let runtime = Arc::new(
-            Runtime::new(
-                platform,
-                settings.clone(),
-                cadence.traffic,
-                traffic_tx,
-                metrics.clone(),
-            )
-            .await?,
-        );
+        let runtime =
+            Arc::new(Runtime::new(platform, settings.clone(), cadence.traffic, traffic_tx).await?);
 
         let engine = MeasurementEngine::new(
             &settings.network,
@@ -188,15 +221,6 @@ impl App {
             metrics.clone(),
         )?;
 
-        let law_ctx = LawContext::new(
-            measurement_rx,
-            metrics.clone(),
-            Arc::clone(&runtime),
-            applied_rx.clone(),
-            traffic_rx,
-            settings.reflectors.num_reflectors as usize,
-            store,
-        );
         #[cfg(all(feature = "ubus", unix))]
         let status = crate::status::Status::new(
             Arc::clone(&runtime),
@@ -206,6 +230,7 @@ impl App {
             settings.law.name.as_str(),
             settings.dry_run,
         );
+        let law_applied = applied_rx.clone();
         let manager = ReflectorManager::new(
             inventory,
             &settings.reflectors,
@@ -221,8 +246,14 @@ impl App {
                 engine_done,
                 manager,
                 manager_inputs: ReflectorInputs::new(applied_rx, manager_measurements),
-                law,
-                law_ctx,
+                law: PreparedLaw {
+                    law,
+                    measurements: measurement_rx,
+                    applied: law_applied,
+                    traffic: traffic_rx,
+                    num_reflectors: settings.reflectors.num_reflectors as usize,
+                    store,
+                },
                 #[cfg(all(feature = "ubus", unix))]
                 status,
             },
@@ -236,12 +267,128 @@ impl App {
     }
 
     pub(crate) async fn run(self) -> anyhow::Result<()> {
-        // Register both handlers eagerly: ctrl_c() alone registers only when polled.
+        // Register both handlers before startup changes any shaper.
         let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
         let mut sigterm =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        let (requests, mut runtime_task) = self.runtime.clone().start(self.metrics.clone()).await?;
+        let (exited, mut exits) = mpsc::unbounded_channel();
+        let (supervisor, task) = SupervisorActor::spawn(
+            Supervisor {
+                prepared: Some(self),
+                active: None,
+                requests,
+                exited,
+                workers: JoinSet::new(),
+                sinks: JoinSet::new(),
+                restore_required: false,
+            },
+            1,
+        )
+        .await?;
+        let parent = supervisor.actor.get_cell();
+        task.drive(async move {
+            let primary = tokio::select! {
+                biased;
+                signal = sigint.recv() => signal.context("SIGINT stream closed").map(|_| ()),
+                signal = sigterm.recv() => signal.context("SIGTERM stream closed").map(|_| ()),
+                stopped = runtime_task.wait() => {
+                    stopped.and_then(|()| Err(anyhow::anyhow!("runtime actor stopped unexpectedly")))
+                }
+                outcome = async {
+                    supervisor.boot(Boot(parent.clone())).await?;
+                    let warmup = tokio::time::sleep(Duration::from_secs(2));
+                    tokio::pin!(warmup);
+                    let mut warming_up = true;
+                    loop {
+                        tokio::select! {
+                            biased;
+                            exit = exits.recv() => {
+                                supervisor.worker_exited(exit.ok_or(ChannelClosed)?).await?;
+                            }
+                            _ = &mut warmup, if warming_up => {
+                                supervisor.activate(Activate(parent.clone())).await?;
+                                warming_up = false;
+                            }
+                        }
+                    }
+                } => outcome,
+            };
 
-        let Self {
+            supervisor.stop(Stop(primary)).await
+        }).await
+    }
+}
+
+struct Boot(crate::actors::Parent);
+struct Activate(crate::actors::Parent);
+struct Stop(anyhow::Result<()>);
+
+#[derive(Clone, Copy)]
+enum WorkerExited {
+    Worker,
+    Sink,
+}
+
+struct NotifyExit {
+    exited: mpsc::UnboundedSender<WorkerExited>,
+    kind: WorkerExited,
+    parent: crate::actors::Parent,
+}
+
+impl Drop for NotifyExit {
+    fn drop(&mut self) {
+        let _ = self.exited.send(self.kind);
+    }
+}
+
+impl NotifyExit {
+    fn spawn(
+        self,
+        group: &mut JoinSet<TaskResult>,
+        name: &'static str,
+        task: impl Future<Output = anyhow::Result<()>> + Send + 'static,
+    ) {
+        group.spawn(async move {
+            let parent = self.parent.clone();
+            let _notify = self;
+            (name, crate::actors::PARENT.scope(parent, task).await)
+        });
+    }
+}
+
+struct ActiveApp {
+    runtime: Arc<Runtime>,
+    prepared: Option<PreparedWorkers>,
+    metrics: MetricsSender,
+    measurement_stop: watch::Sender<bool>,
+    measurement_done: watch::Receiver<bool>,
+}
+
+struct Supervisor {
+    prepared: Option<App>,
+    active: Option<ActiveApp>,
+    requests: RuntimeRef,
+    exited: mpsc::UnboundedSender<WorkerExited>,
+    workers: JoinSet<TaskResult>,
+    sinks: JoinSet<TaskResult>,
+    restore_required: bool,
+}
+
+crate::actors::actor! {
+    SupervisorActor, SupervisorRef, SupervisorMessage for Supervisor;
+    tell {}
+    ask {
+        Boot(Boot) -> () => boot;
+        Activate(Activate) -> () => activate;
+        WorkerExited(WorkerExited) -> () => worker_exited;
+        Stop(Stop) -> () => stop;
+    }
+}
+
+impl Supervisor {
+    async fn boot(&mut self, Boot(parent): Boot) -> anyhow::Result<()> {
+        let App {
             runtime,
             prepared,
             exporter,
@@ -249,72 +396,100 @@ impl App {
             metrics,
             dry_run,
             measurement_stop,
-            mut measurement_done,
-        } = self;
-        let mut workers = JoinSet::new();
-        let mut sinks = JoinSet::new();
+            measurement_done,
+        } = self.prepared.take().context("app already booted")?;
+        self.active = Some(ActiveApp {
+            runtime,
+            prepared: Some(prepared),
+            metrics,
+            measurement_stop,
+            measurement_done,
+        });
+        let active = self.active.as_mut().expect("app entry saved above");
+        let notify = || NotifyExit {
+            exited: self.exited.clone(),
+            kind: WorkerExited::Sink,
+            parent: parent.clone(),
+        };
         if let Some(exporter) = exporter {
-            sinks.spawn(async move { ("metrics exporter", exporter.run().await) });
+            notify().spawn(&mut self.sinks, "metrics exporter", exporter.run());
         }
         if let Some(writer) = csv_writer {
-            sinks.spawn(async move { ("CSV diagnostics", writer.run().await) });
+            notify().spawn(&mut self.sinks, "CSV diagnostics", writer.run());
         }
         let starting = Metric::event("starting", "", None);
-        metrics.send(if dry_run {
+        active.metrics.send(if dry_run {
             starting.tag("dry_run", "true")
         } else {
             starting
         });
 
-        let mut restore_required = false;
-        let result = tokio::select! {
-            biased;
-            signal = sigint.recv() => signal.context("SIGINT stream closed").map(|_| ()),
-            signal = sigterm.recv() => signal.context("SIGTERM stream closed").map(|_| ()),
-            result = async {
-                restore_required = true;
-                for direction in [Direction::Download, Direction::Upload] {
-                    let Some(shaper) = runtime.shaper(direction) else {
-                        continue;
-                    };
-                    let rate = shaper.min_kbps;
-                    info!("Requesting minimum {direction:?} shaper rate: {rate}");
-                    runtime
-                        .set_rate(direction, rate)
-                        .await
-                        .with_context(|| format!("Initializing {direction:?} shaping"))?;
-                }
-                info!("Sleeping for 2 seconds to give the shaper a chance to control existing bloat");
-                tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(2)) => {},
-                    completed = sinks.join_next(), if !sinks.is_empty() => {
-                        return unexpected_completion(completed);
-                    }
-                }
-                prepared.start(Arc::clone(&runtime), &mut workers);
-                tokio::select! {
-                    completed = workers.join_next() => unexpected_completion(completed),
-                    completed = sinks.join_next(), if !sinks.is_empty() => unexpected_completion(completed),
-                }
-            } => result,
+        self.restore_required = true;
+        for direction in [Direction::Download, Direction::Upload] {
+            if let Some(shaper) = active.runtime.shaper(direction) {
+                info!(
+                    "Requesting minimum {direction:?} shaper rate: {}",
+                    shaper.min_kbps
+                );
+                self.requests
+                    .set_rate(SetRate(direction, shaper.min_kbps))
+                    .await
+                    .with_context(|| format!("Initializing {direction:?} shaping"))?;
+            }
+        }
+        info!("Sleeping for 2 seconds to give the shaper a chance to control existing bloat");
+        Ok(())
+    }
+
+    async fn activate(&mut self, Activate(parent): Activate) -> anyhow::Result<()> {
+        let active = self.active.as_mut().context("app has not booted")?;
+        let prepared = active
+            .prepared
+            .take()
+            .context("workers have already started")?;
+        prepared.start(
+            active.runtime.clone(),
+            self.requests.clone(),
+            active.metrics.clone(),
+            (self.exited.clone(), parent),
+            &mut self.workers,
+        );
+        Ok(())
+    }
+
+    async fn worker_exited(&mut self, exit: WorkerExited) -> anyhow::Result<()> {
+        let group = match exit {
+            WorkerExited::Worker => &mut self.workers,
+            WorkerExited::Sink => &mut self.sinks,
         };
-        measurement_stop.send_replace(true);
-        // Allow the single measurement task to close its live sessions.
-        let _ = tokio::time::timeout(
-            Duration::from_secs(2),
-            measurement_done.wait_for(|done| *done),
-        )
-        .await;
+        unexpected_completion(group.join_next().await)
+    }
+
+    async fn stop(&mut self, Stop(primary): Stop) -> anyhow::Result<()> {
+        let Some(mut active) = self.active.take() else {
+            return primary;
+        };
+        active.measurement_stop.send_replace(true);
+        // No measurement session has been started during warmup.
+        if active.prepared.is_none() {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(2),
+                active.measurement_done.wait_for(|done| *done),
+            )
+            .await;
+        }
+        drop(active.prepared.take());
         let cleanup = shutdown(
-            runtime,
-            workers,
-            sinks,
-            metrics,
-            restore_required,
-            result.is_ok(),
+            active.runtime,
+            &self.requests,
+            std::mem::take(&mut self.workers),
+            std::mem::take(&mut self.sinks),
+            active.metrics,
+            self.restore_required,
+            primary.is_ok(),
         )
         .await;
-        match (result, cleanup) {
+        match (primary, cleanup) {
             (Err(primary), Err(cleanup)) => {
                 Err(primary.context(format!("Shutdown also failed: {cleanup:#}")))
             }
@@ -325,34 +500,50 @@ impl App {
 }
 
 impl PreparedWorkers {
-    fn start(self, runtime: Arc<Runtime>, workers: &mut JoinSet<TaskResult>) {
+    fn start(
+        self,
+        runtime: Arc<Runtime>,
+        requests: RuntimeRef,
+        metrics: MetricsSender,
+        (exited, parent): (mpsc::UnboundedSender<WorkerExited>, crate::actors::Parent),
+        workers: &mut JoinSet<TaskResult>,
+    ) {
         let PreparedWorkers {
             engine,
             engine_done,
             manager,
             manager_inputs,
             law,
-            law_ctx,
             #[cfg(all(feature = "ubus", unix))]
             status,
         } = self;
+        let notify = || NotifyExit {
+            exited: exited.clone(),
+            kind: WorkerExited::Worker,
+            parent: parent.clone(),
+        };
         #[cfg(all(feature = "ubus", unix))]
         if let Some(status) = status {
-            workers.spawn(async move { ("ubus status", status.run().await) });
+            notify().spawn(workers, "ubus status", status.run());
         }
-        workers.spawn(async move { ("runtime sampler", runtime.run().await) });
-        workers.spawn(async move {
+        notify().spawn(
+            workers,
+            "runtime sampler",
+            runtime.clone().sample(requests.clone()),
+        );
+        notify().spawn(workers, "measurement engine", async move {
             let result = engine.run().await;
             engine_done.send_replace(true);
-            ("measurement engine", result)
+            result
         });
-        workers.spawn(async move { ("control law", law.run(law_ctx).await) });
-        workers.spawn(async move { ("reflector manager", manager.run(manager_inputs).await) });
+        notify().spawn(workers, "control law", law.run(runtime, requests, metrics));
+        notify().spawn(workers, "reflector manager", manager.run(manager_inputs));
     }
 }
 
 async fn shutdown(
     runtime: Arc<Runtime>,
+    requests: &RuntimeRef,
     mut workers: JoinSet<TaskResult>,
     mut sinks: JoinSet<TaskResult>,
     metrics: MetricsSender,
@@ -370,15 +561,20 @@ async fn shutdown(
 
     if restore_required {
         info!("Restoring shapers to configured base rates");
-        if let Err(error) = runtime.restore_shaper().await {
-            failures.push(format!("Restoring shapers: {error:#}"));
+        match requests.restore(RestoreShaping).await {
+            Ok(()) => {}
+            Err(error) if error.is::<ChannelClosed>() => {
+                // The runtime actor may have failed. The law is already stopped.
+                if let Err(error) = runtime.restore_shaper(&metrics).await {
+                    failures.push(format!("Restoring shapers: {error:#}"));
+                }
+            }
+            Err(error) => failures.push(format!("Restoring shapers: {error:#}")),
         }
     }
-
     let reason = if signal_teardown { "signal" } else { "error" };
     metrics.send(Metric::event("stopping", reason, None));
-    // The exporter stops once every sender is gone. The workers' senders went
-    // with their tasks; the runtime's goes with the last Arc, held here.
+    // The exporter drains once the worker and runtime senders have closed.
     drop(metrics);
     drop(runtime);
     let drained = tokio::time::timeout(SINK_DRAIN_TIMEOUT, async {
