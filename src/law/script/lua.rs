@@ -145,13 +145,13 @@ impl Backend for LuaBackend {
     }
 
     fn config(&self) -> anyhow::Result<ScriptConfig> {
-        // An empty table is a list: an empty map would be an option that
-        // takes no keys. Tables with both list items and keys are rejected,
-        // rather than read as a list with the keys dropped.
-        let options = DeserializeOptions::new()
-            .encode_empty_tables_as_array(true)
-            .detect_mixed_tables(true);
+        // In config an empty table is a list, since an empty map would be an
+        // option that takes no keys, and a table with both list items and
+        // keys is rejected rather than read as a list with the keys dropped.
+        // mlua's mixed-table detection reads every empty table as a list, so
+        // describe, which holds keyword tables, is read without it.
         let read = |key: &str| -> anyhow::Result<serde_json::Map<String, serde_json::Value>> {
+            let options = DeserializeOptions::new().detect_mixed_tables(key == "config");
             let value = self.law.get::<mlua::Value>(key)?;
             match self.lua.from_value_with(value, options) {
                 Ok(serde_json::Value::Null) => Ok(serde_json::Map::new()),
