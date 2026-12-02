@@ -2,176 +2,104 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
-//! Mailbox and task wiring. Each worker declares its concrete message protocol
-//! beside its state and handlers.
+//! Glue between kameo actors and the daemon's tasks. Every actor implements
+//! kameo's `Actor`, and `Message<M>` once per message it accepts, on its own
+//! state; callers hold its `ActorRef` directly.
+//!
+//! kameo's mailbox has a single queue. Inputs that must overtake queued mail
+//! (clock steps, plan changes, flush deadlines) are awaited in the actor's own
+//! [`kameo::Actor::next`], ahead of the mailbox, and handled as mail through
+//! [`own_mail`].
 
-use std::{future::Future, pin::Pin};
-use tokio::task::JoinHandle;
+use std::future::Future;
 
-/// Owns the actor task while an I/O subscription is feeding its mailbox.
-pub(crate) struct ActorTask {
-    cancel: Option<Box<dyn FnOnce() + Send>>,
-    finished: Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>>,
-}
+use kameo::{
+    Actor,
+    actor::{ActorRef, Spawn, WeakActorRef},
+    error::{ActorStopReason, PanicError, SendError},
+    mailbox::{self, Signal},
+    message::Message,
+};
 
-impl ActorTask {
-    pub(crate) fn new<T: Send + 'static>(
-        task: JoinHandle<T>,
-        outcome: impl FnOnce(T) -> anyhow::Result<()> + Send + 'static,
-    ) -> Self {
-        let abort = task.abort_handle();
-        Self::watch(async move { outcome(task.await?) }, move || abort.abort())
-    }
+use crate::error::ChannelClosed;
 
-    pub(crate) fn watch(
-        finished: impl Future<Output = anyhow::Result<()>> + Send + 'static,
-        cancel: impl FnOnce() + Send + 'static,
-    ) -> Self {
-        Self {
-            cancel: Some(Box::new(cancel)),
-            finished: Box::pin(finished),
-        }
-    }
-
-    pub(crate) async fn wait(&mut self) -> anyhow::Result<()> {
-        self.finished.as_mut().await
-    }
-
-    pub(crate) async fn drive(
-        mut self,
-        inputs: impl Future<Output = anyhow::Result<()>>,
-    ) -> anyhow::Result<()> {
-        tokio::select! {
-            biased;
-            result = inputs => result,
-            stopped = self.wait() => {
-                stopped?;
-                anyhow::bail!("actor exited while its inputs were open")
-            }
-        }
-    }
-}
-
-impl Drop for ActorTask {
-    fn drop(&mut self) {
-        if let Some(cancel) = self.cancel.take() {
-            cancel();
-        }
-    }
-}
-
-/// Asynchronous worker errors are reported to the owner without adding a reply
-/// to each data-plane message.
-pub(crate) struct ActorFault(Option<tokio::sync::oneshot::Sender<anyhow::Error>>);
-
-impl ActorFault {
-    pub(crate) fn channel() -> (Self, tokio::sync::oneshot::Receiver<anyhow::Error>) {
-        let (send, recv) = tokio::sync::oneshot::channel();
-        (Self(Some(send)), recv)
-    }
-
-    pub(crate) fn report(&mut self, result: anyhow::Result<()>) {
-        if let Err(error) = result
-            && let Some(send) = self.0.take()
-        {
-            let _ = send.send(error);
-        }
-    }
-}
-
-pub(crate) type Parent = kameo::actor::ActorRef<crate::app::SupervisorActor>;
-tokio::task_local!(pub(crate) static PARENT: Parent);
-
-macro_rules! actor {
-    (
-        $actor_vis:vis $actor:ident, $vis:vis $handle:ident, $mail:ident for $state:ty;
-        tell { $($tv:ident($tm:ty) => $tell:ident;)* }
-        ask { $($av:ident($am:ty) -> $ret:ty => $ask:ident;)* }
-    ) => {
-
-        $actor_vis struct $actor($state);
-
-        impl kameo::Actor for $actor {
-            type Args = $state;
-            type Error = std::convert::Infallible;
-
-            async fn on_start(state: $state, _: kameo::actor::ActorRef<Self>) -> Result<Self, Self::Error> {
-                Ok(Self(state))
-            }
-
-            async fn on_link_died(
-                &mut self,
-                _: kameo::actor::WeakActorRef<Self>,
-                _: kameo::actor::ActorId,
-                _: kameo::error::ActorStopReason,
-            ) -> Result<std::ops::ControlFlow<kameo::error::ActorStopReason>, Self::Error> {
-                // The app uses the worker's terminal result to coordinate cleanup.
-                Ok(std::ops::ControlFlow::Continue(()))
-            }
-        }
-
-        $(impl kameo::message::Message<$tm> for $actor {
-            type Reply = ();
-            async fn handle(&mut self, message: $tm, _: &mut kameo::message::Context<Self, ()>) {
-                self.0.$tell(message).await;
-            }
-        })*
-
-        $(impl kameo::message::Message<$am> for $actor {
-            type Reply = anyhow::Result<$ret>;
-            async fn handle(&mut self, message: $am, _: &mut kameo::message::Context<Self, Self::Reply>) -> Self::Reply {
-                self.0.$ask(message).await
-            }
-        })*
-
-        #[derive(Clone)]
-        $vis struct $handle(kameo::actor::ActorRef<$actor>);
-
-        impl $actor {
-            async fn spawn(state: $state, capacity: usize) -> anyhow::Result<($handle, $crate::actors::ActorTask)> {
-                use kameo::actor::Spawn;
-                if let Ok(parent) = $crate::actors::PARENT.try_with(Clone::clone) {
-                    let state = std::sync::Mutex::new(Some(state));
-                    let reference = Self::supervise_with(&parent, move || {
-                        state.lock().expect("actor state mutex poisoned").take()
-                            .expect("a child with RestartPolicy::Never starts once")
-                    })
-                    .restart_policy(kameo::supervision::RestartPolicy::Never)
-                    .spawn_with_mailbox(kameo::mailbox::bounded(capacity)).await;
-                    let running = reference.clone();
-                    let cancel = reference.clone();
-                    let task = $crate::actors::ActorTask::watch(async move {
-                        let reason = running.wait_for_shutdown_result().await
-                            .map_err(|error| anyhow::anyhow!("{error}"))?;
-                        anyhow::ensure!(reason.is_normal(), "{reason}");
-                        Ok(())
-                    }, move || cancel.kill());
-                    return Ok(($handle(reference), task));
-                }
-                let prepared = Self::prepare_with_mailbox(kameo::mailbox::bounded(capacity));
-                let reference = prepared.actor_ref().clone();
-                let task = prepared.spawn(state);
-                Ok(($handle(reference), $crate::actors::ActorTask::new(task, |result| {
-                    let (_, reason) = result.map_err(|error| anyhow::anyhow!("{error}"))?;
-                    anyhow::ensure!(reason.is_normal(), "{reason}");
-                    Ok(())
-                })))
-            }
-        }
-
-        impl $handle {
-            $(pub(crate) async fn $tell(&self, message: $tm) -> anyhow::Result<()> {
-                self.0.tell(message).await.map_err(|_| $crate::error::ChannelClosed.into())
-            })*
-            $(pub(crate) async fn $ask(&self, message: $am) -> anyhow::Result<$ret> {
-                match self.0.ask(message).await {
-                    Ok(reply) => Ok(reply),
-                    Err(kameo::error::SendError::HandlerError(error)) => Err(error),
-                    Err(_) => Err($crate::error::ChannelClosed.into()),
-                }
-            })*
-        }
-
+/// Runs `actor` on the current task while `inputs` feeds it. Once the inputs
+/// end and drop their references, the actor drains its mailbox and stops. If
+/// the actor stops first, its result is the result.
+pub(crate) async fn feed<A, F>(
+    capacity: usize,
+    actor: A,
+    inputs: impl FnOnce(ActorRef<A>) -> F,
+) -> anyhow::Result<()>
+where
+    A: Actor<Args = A>,
+    F: Future<Output = anyhow::Result<()>>,
+{
+    let prepared = A::prepare_with_mailbox(mailbox::bounded(capacity));
+    let inputs = inputs(prepared.actor_ref().clone());
+    let running = prepared.run(actor);
+    tokio::pin!(running);
+    let fed = tokio::select! {
+        biased;
+        stopped = &mut running => return outcome(stopped),
+        fed = inputs => fed,
     };
+    outcome(running.await).and(fed)
 }
-pub(crate) use actor;
+
+/// How an actor run on the current task ended.
+pub(crate) fn outcome<A>(stopped: Result<(A, ActorStopReason), PanicError>) -> anyhow::Result<()> {
+    match stopped {
+        Ok((_, reason)) => stop_reason(reason),
+        Err(panic) => Err(handler_error(&panic)),
+    }
+}
+
+/// Only a normal stop is a success. A told handler that returned an error
+/// stops its actor as panicked, carrying that error.
+pub(crate) fn stop_reason(reason: ActorStopReason) -> anyhow::Result<()> {
+    match reason {
+        ActorStopReason::Normal => Ok(()),
+        ActorStopReason::Panicked(panic) => Err(handler_error(&panic)),
+        reason => Err(anyhow::anyhow!("{reason}")),
+    }
+}
+
+/// The handler's own error, rebuilt, since kameo keeps it shared. A closed
+/// channel stays recognisable for signal teardown.
+fn handler_error(panic: &PanicError) -> anyhow::Error {
+    panic
+        .with_downcast_ref(|error: &anyhow::Error| {
+            let message = format!("{error:#}");
+            if error.chain().any(|cause| cause.is::<ChannelClosed>()) {
+                anyhow::Error::new(ChannelClosed).context(message)
+            } else {
+                anyhow::anyhow!(message)
+            }
+        })
+        .unwrap_or_else(|| anyhow::anyhow!("{panic}"))
+}
+
+/// An asked handler's own error, or [`ChannelClosed`] if the actor is gone.
+pub(crate) fn reply<T, M>(asked: Result<T, SendError<M, anyhow::Error>>) -> anyhow::Result<T> {
+    asked.map_err(|error| match error {
+        SendError::HandlerError(error) => error,
+        _ => ChannelClosed.into(),
+    })
+}
+
+/// `message`, delivered to the actor from its own [`kameo::Actor::next`] as
+/// if it had told it to itself. `None` once nothing can send it mail.
+pub(crate) fn own_mail<A, M>(actor: &WeakActorRef<A>, message: M) -> Option<Signal<A>>
+where
+    A: Message<M>,
+    M: Send + 'static,
+{
+    Some(Signal::Message {
+        message: Box::new(message),
+        actor_ref: actor.upgrade()?,
+        reply: None,
+        sent_within_actor: true,
+        message_name: <A as Message<M>>::name(),
+    })
+}

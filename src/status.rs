@@ -9,21 +9,31 @@
 
 use std::{
     collections::{HashMap, VecDeque},
+    future::Future,
     path::Path,
+    pin::Pin,
     sync::Arc,
     time::{Duration, Instant},
 };
 
-use anyhow::Context;
+use anyhow::Context as _;
+use kameo::{
+    Actor,
+    actor::ActorRef,
+    error::Infallible,
+    message::{Context, Message},
+};
 use log::info;
 use tokio::{
     sync::{broadcast, broadcast::error::RecvError, watch},
     time,
 };
-use tokio_ubus::{DEFAULT_SOCKET, Object, Server, Status as UbusStatus, Table, Value};
+use tokio_ubus::{
+    DEFAULT_SOCKET, Object, Reply, Request, Server, Status as UbusStatus, Table, Value,
+};
 
 use crate::{
-    VERSION,
+    VERSION, actors,
     error::ChannelClosed,
     measurement::{
         model::{
@@ -61,20 +71,6 @@ struct GetStatus;
 struct GetHistory;
 struct GetReflectors;
 
-crate::actors::actor! {
-    StatusActor, StatusRef, StatusMessage for State;
-    tell {
-        Measure(MeasurementEvent) => measure;
-        Traffic(TrafficRates) => add_traffic;
-        Tick(CloseHistorySlot) => close_slots;
-    }
-    ask {
-        Status(GetStatus) -> Table => status;
-        History(GetHistory) -> Table => history;
-        Reflectors(GetReflectors) -> Table => reflectors;
-    }
-}
-
 impl Status {
     pub(crate) fn new(
         runtime: Arc<Runtime>,
@@ -110,89 +106,69 @@ impl Status {
         } = self;
         let mut traffic = state.runtime.traffic_updates();
         let object_name = format!("unravel.{}", state.instance);
-        let (status, task) = StatusActor::spawn(state, 1).await?;
-        let object = Object::new(object_name)
-            .method("status", {
-                let status = status.clone();
-                move |_| {
-                    let status = status.clone();
-                    async move {
-                        status
-                            .status(GetStatus)
-                            .await
-                            .map(Some)
-                            .map_err(|_| UbusStatus::SYSTEM_ERROR)
-                    }
-                }
-            })
-            .method("history", {
-                let status = status.clone();
-                move |_| {
-                    let status = status.clone();
-                    async move {
-                        status
-                            .history(GetHistory)
-                            .await
-                            .map(Some)
-                            .map_err(|_| UbusStatus::SYSTEM_ERROR)
-                    }
-                }
-            })
-            .method("reflectors", {
-                let status = status.clone();
-                move |_| {
-                    let status = status.clone();
-                    async move {
-                        status
-                            .reflectors(GetReflectors)
-                            .await
-                            .map(Some)
-                            .map_err(|_| UbusStatus::SYSTEM_ERROR)
-                    }
-                }
-            });
-        let server = Server::new().object(object);
         let mut ticker =
             time::interval_at(time::Instant::now() + HISTORY_INTERVAL, HISTORY_INTERVAL);
         ticker.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
-        task.drive(async move {
+        actors::feed(1, state, |status| async move {
+            let object = Object::new(object_name)
+                .method("status", query(&status, || GetStatus))
+                .method("history", query(&status, || GetHistory))
+                .method("reflectors", query(&status, || GetReflectors));
+            let server = Server::new().object(object);
+            let recording = async move {
+                loop {
+                    tokio::select! {
+                        _ = ticker.tick() => status.tell(CloseHistorySlot).await.map_err(|_| ChannelClosed)?,
+                        changed = traffic.changed() => {
+                            changed.context("Traffic channel closed")?;
+                            let sample = *traffic.borrow_and_update();
+                            if let Some(sample) = sample {
+                                status.tell(sample).await.map_err(|_| ChannelClosed)?;
+                            }
+                        }
+                        event = measurements.recv() => match event {
+                            Ok(event) => status.tell(event).await.map_err(|_| ChannelClosed)?,
+                            // Lost results only thin the reflector figures.
+                            Err(RecvError::Lagged(_)) => {}
+                            Err(RecvError::Closed) => {
+                                return Err(ChannelClosed).context("Measurement channel closed");
+                            }
+                        },
+                    }
+                }
+            };
             tokio::select! {
                 result = server.run() => result,
-                result = async {
-                    loop {
-                        tokio::select! {
-                            biased;
-                            _ = ticker.tick() => status.close_slots(CloseHistorySlot).await?,
-                            changed = traffic.changed() => {
-                                changed.context("Traffic channel closed")?;
-                                let sample = *traffic.borrow_and_update();
-                                if let Some(sample) = sample {
-                                    status.add_traffic(sample).await?;
-                                }
-                            }
-                            event = measurements.recv() => match event {
-                                Ok(event) => status.measure(event).await?,
-                                Err(RecvError::Lagged(_)) => {}
-                                Err(RecvError::Closed) => return Err(ChannelClosed).context("Measurement channel closed"),
-                            },
-                        }
-                    }
-                } => result,
+                result = recording => result,
             }
-        }).await
+        })
+        .await
+    }
+}
+
+/// A ubus method answered by asking the status actor. kameo has one queue,
+/// so a query waits behind at most one recorded result.
+fn query<M: Send + 'static>(
+    status: &ActorRef<State>,
+    message: fn() -> M,
+) -> impl Fn(Request) -> Pin<Box<dyn Future<Output = Reply> + Send>> + Send + Sync + 'static
+where
+    State: Message<M, Reply = Option<Table>>,
+{
+    let status = status.clone();
+    move |_| {
+        let status = status.clone();
+        Box::pin(async move {
+            status
+                .ask(message())
+                .await
+                .map_err(|_| UbusStatus::SYSTEM_ERROR)
+        })
     }
 }
 
 impl State {
-    async fn measure(&mut self, event: MeasurementEvent) {
-        self.recorded
-            .reflectors
-            .entry(event.target.clone())
-            .or_default()
-            .record(&event);
-    }
-
-    async fn status(&mut self, _: GetStatus) -> anyhow::Result<Table> {
+    fn status(&self) -> Table {
         let traffic = self.runtime.traffic();
         let reflectors = self.applied.borrow().active_targets().len();
         let mut table = Table::new()
@@ -234,10 +210,10 @@ impl State {
             }
             table.push(direction.as_str(), entry);
         }
-        Ok(table)
+        table
     }
 
-    async fn history(&mut self, _: GetHistory) -> anyhow::Result<Table> {
+    fn history(&self) -> Table {
         let recorded = &self.recorded;
         let interval = i32::try_from(HISTORY_INTERVAL.as_secs()).unwrap_or(i32::MAX);
         let window = i32::try_from(HISTORY_SLOTS).map_or(i32::MAX, |n| n.saturating_mul(interval));
@@ -247,10 +223,10 @@ impl State {
         for (direction, history) in recorded.directions() {
             table.push(direction.as_str(), history.table());
         }
-        Ok(table)
+        table
     }
 
-    async fn reflectors(&mut self, _: GetReflectors) -> anyhow::Result<Table> {
+    fn reflectors(&self) -> Table {
         let applied = self.applied.borrow();
         let recorded = &self.recorded;
         let now = Instant::now();
@@ -276,7 +252,7 @@ impl State {
                 Value::Table(entry)
             })
             .collect::<Vec<_>>();
-        Ok(Table::new().with("reflectors", list))
+        Table::new().with("reflectors", list)
     }
 }
 
@@ -449,8 +425,59 @@ impl Probes {
     }
 }
 
-impl State {
-    async fn close_slots(&mut self, _: CloseHistorySlot) {
+impl Actor for State {
+    type Args = Self;
+    type Error = Infallible;
+
+    async fn on_start(state: Self, _: ActorRef<Self>) -> Result<Self, Infallible> {
+        Ok(state)
+    }
+}
+
+impl Message<GetStatus> for State {
+    type Reply = Option<Table>;
+
+    async fn handle(&mut self, _: GetStatus, _: &mut Context<Self, Self::Reply>) -> Self::Reply {
+        Some(self.status())
+    }
+}
+
+impl Message<GetHistory> for State {
+    type Reply = Option<Table>;
+
+    async fn handle(&mut self, _: GetHistory, _: &mut Context<Self, Self::Reply>) -> Self::Reply {
+        Some(self.history())
+    }
+}
+
+impl Message<GetReflectors> for State {
+    type Reply = Option<Table>;
+
+    async fn handle(
+        &mut self,
+        _: GetReflectors,
+        _: &mut Context<Self, Self::Reply>,
+    ) -> Self::Reply {
+        Some(self.reflectors())
+    }
+}
+
+impl Message<MeasurementEvent> for State {
+    type Reply = ();
+
+    async fn handle(&mut self, event: MeasurementEvent, _: &mut Context<Self, ()>) {
+        self.recorded
+            .reflectors
+            .entry(event.target.clone())
+            .or_default()
+            .record(&event);
+    }
+}
+
+impl Message<CloseHistorySlot> for State {
+    type Reply = ();
+
+    async fn handle(&mut self, _: CloseHistorySlot, _: &mut Context<Self, ()>) {
         let applied = self.applied.borrow();
         let recorded = &mut self.recorded;
         for direction in [Direction::Download, Direction::Upload] {
@@ -469,8 +496,12 @@ impl State {
                 .any(|t| &t.assignment.target == target)
         });
     }
+}
 
-    async fn add_traffic(&mut self, sample: TrafficRates) {
+impl Message<TrafficRates> for State {
+    type Reply = ();
+
+    async fn handle(&mut self, sample: TrafficRates, _: &mut Context<Self, ()>) {
         let recorded = &mut self.recorded;
         for (direction, kbps) in [
             (Direction::Download, sample.rx_kbps),

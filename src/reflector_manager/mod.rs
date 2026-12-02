@@ -24,6 +24,16 @@ use std::{
 };
 use tokio::sync::{broadcast, watch};
 
+use kameo::{
+    Actor,
+    actor::{ActorRef, WeakActorRef},
+    error::Infallible,
+    mailbox::{MailboxReceiver, Signal},
+    message::{Context, Message},
+};
+
+use crate::actors;
+
 /// Protocol preference is the target's variant order, and only breaks ties
 /// within a class's RTT shortlist.
 fn same_protocol(a: &MeasurementTarget, b: &MeasurementTarget) -> bool {
@@ -328,25 +338,84 @@ pub(crate) struct ReflectorInputs {
     measurements: broadcast::Receiver<MeasurementEvent>,
 }
 
-struct AppliedPlanChanged;
+struct PlanApplied;
 struct Maintenance;
 struct MeasurementLag(u64);
 
-struct ReflectorState {
+/// The manager, with the applied plan it selects against.
+struct ReflectorActor {
     manager: ReflectorManager,
     applied: watch::Receiver<AppliedState>,
-    fault: crate::actors::ActorFault,
 }
 
-crate::actors::actor! {
-    ReflectorActor, ReflectorRef, ReflectorMessage for ReflectorState;
-    tell {
-        Measurement(MeasurementEvent) => measurement;
-        Lag(MeasurementLag) => lag;
+impl Actor for ReflectorActor {
+    type Args = Self;
+    type Error = Infallible;
+
+    async fn on_start(state: Self, _: ActorRef<Self>) -> Result<Self, Infallible> {
+        Ok(state)
     }
-    ask {
-        Applied(AppliedPlanChanged) -> () => plan_changed;
-        Maintain(Maintenance) -> () => maintenance;
+
+    /// A newly applied plan is taken before any queued mail, so every pass
+    /// sees the engine's latest acknowledgement.
+    async fn next(
+        &mut self,
+        actor: WeakActorRef<Self>,
+        mailbox: &mut MailboxReceiver<Self>,
+    ) -> Result<Option<Signal<Self>>, Infallible> {
+        // A closed channel fails the handler.
+        Ok(tokio::select! {
+            biased;
+            _ = self.applied.changed() => actors::own_mail(&actor, PlanApplied),
+            signal = mailbox.recv() => signal,
+        })
+    }
+}
+
+impl Message<MeasurementEvent> for ReflectorActor {
+    type Reply = anyhow::Result<()>;
+
+    async fn handle(
+        &mut self,
+        event: MeasurementEvent,
+        _: &mut Context<Self, Self::Reply>,
+    ) -> Self::Reply {
+        self.manager.observe(event);
+        self.manager.evaluate()
+    }
+}
+
+impl Message<MeasurementLag> for ReflectorActor {
+    type Reply = anyhow::Result<()>;
+
+    async fn handle(
+        &mut self,
+        MeasurementLag(count): MeasurementLag,
+        _: &mut Context<Self, Self::Reply>,
+    ) -> Self::Reply {
+        warn!("Reflector manager missed {count} measurements");
+        self.manager
+            .metrics
+            .send(Metric::event("measurement_lag", "reflector_manager", None));
+        self.manager.evaluate()
+    }
+}
+
+impl Message<PlanApplied> for ReflectorActor {
+    type Reply = anyhow::Result<()>;
+
+    async fn handle(&mut self, _: PlanApplied, _: &mut Context<Self, Self::Reply>) -> Self::Reply {
+        self.applied.has_changed().map_err(|_| ChannelClosed)?;
+        self.manager.applied_state = self.applied.borrow_and_update().clone();
+        self.manager.evaluate()
+    }
+}
+
+impl Message<Maintenance> for ReflectorActor {
+    type Reply = anyhow::Result<()>;
+
+    async fn handle(&mut self, _: Maintenance, _: &mut Context<Self, Self::Reply>) -> Self::Reply {
+        self.manager.evaluate()
     }
 }
 
@@ -359,39 +428,6 @@ impl ReflectorInputs {
             applied,
             measurements,
         }
-    }
-}
-
-impl ReflectorState {
-    async fn measurement(&mut self, event: MeasurementEvent) {
-        self.manager.observe(event);
-        let result = self.refresh(false);
-        self.fault.report(result);
-    }
-
-    async fn lag(&mut self, MeasurementLag(count): MeasurementLag) {
-        warn!("Reflector manager missed {count} measurements");
-        self.manager
-            .metrics
-            .send(Metric::event("measurement_lag", "reflector_manager", None));
-        let result = self.refresh(false);
-        self.fault.report(result);
-    }
-
-    async fn plan_changed(&mut self, _: AppliedPlanChanged) -> anyhow::Result<()> {
-        self.refresh(true)
-    }
-
-    async fn maintenance(&mut self, _: Maintenance) -> anyhow::Result<()> {
-        self.refresh(false)
-    }
-
-    fn refresh(&mut self, changed: bool) -> anyhow::Result<()> {
-        // A closed channel still holds its last value.
-        if changed || self.applied.has_changed().unwrap_or(true) {
-            self.manager.applied_state = self.applied.borrow_and_update().clone();
-        }
-        self.manager.evaluate()
     }
 }
 
@@ -652,38 +688,31 @@ impl ReflectorManager {
     }
 
     pub(crate) async fn run(self, inputs: ReflectorInputs) -> anyhow::Result<()> {
-        let mut applied = inputs.applied.clone();
-        let mut measurements = inputs.measurements;
-        let (fault, mut failed) = crate::actors::ActorFault::channel();
-        let (manager, task) = ReflectorActor::spawn(
-            ReflectorState {
-                manager: self,
-                applied: inputs.applied,
-                fault,
-            },
-            1,
-        )
-        .await?;
+        let ReflectorInputs {
+            applied,
+            mut measurements,
+        } = inputs;
         let mut timer = tokio::time::interval(Duration::from_secs(1));
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        task.drive(async move {
+        let actor = ReflectorActor {
+            manager: self,
+            applied,
+        };
+        actors::feed(1, actor, |manager| async move {
             loop {
                 tokio::select! {
-                    biased;
-                    error = &mut failed => return Err(error.map_err(|_| ChannelClosed)?),
-                    changed = applied.changed() => {
-                        changed.map_err(|_| ChannelClosed)?;
-                        manager.plan_changed(AppliedPlanChanged).await?;
-                    }
-                    _ = timer.tick() => manager.maintenance(Maintenance).await?,
+                    _ = timer.tick() => manager.tell(Maintenance).await.map_err(|_| ChannelClosed)?,
                     event = measurements.recv() => match event {
-                        Ok(event) => manager.measurement(event).await?,
-                        Err(broadcast::error::RecvError::Lagged(count)) => manager.lag(MeasurementLag(count)).await?,
+                        Ok(event) => manager.tell(event).await.map_err(|_| ChannelClosed)?,
+                        Err(broadcast::error::RecvError::Lagged(count)) => {
+                            manager.tell(MeasurementLag(count)).await.map_err(|_| ChannelClosed)?;
+                        }
                         Err(broadcast::error::RecvError::Closed) => return Err(ChannelClosed.into()),
                     }
                 }
             }
-        }).await
+        })
+        .await
     }
 }
 
