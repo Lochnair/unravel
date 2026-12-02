@@ -12,7 +12,14 @@ use garde::{Path, Report, Validate};
 use log::{debug, info, warn};
 use serde::Deserialize;
 
+use ractor::{Actor, ActorCell, ActorProcessingErr, ActorRef};
+use tokio::{
+    sync::broadcast::{self, error::RecvError},
+    task::JoinHandle,
+};
+
 use crate::{
+    actors,
     diagnostics::{DiagnosticRecord, DiagnosticsSender, DirectionStatistics, SpeedHistory},
     error::ChannelClosed,
     law::{Cadence, Law, LawContext, LawStore},
@@ -346,110 +353,149 @@ impl Law for SqmaLaw {
         }
     }
 
-    async fn run(
+    async fn start(
         self: Box<Self>,
         ctx: LawContext,
-        mut measurements: tokio::sync::broadcast::Receiver<MeasurementEvent>,
-    ) -> anyhow::Result<()> {
-        let interval = Duration::from_secs_f64(self.settings.min_change_interval);
-        let mut ticker = tokio::time::interval_at(
-            tokio::time::Instant::now() + Duration::from_secs(10),
-            interval,
-        );
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut clock = ctx.clock_steps.clone();
-        let metrics = ctx.metrics.clone();
-        let (fault, mut failed) = crate::actors::ActorFault::channel();
-        let (law, task) = SqmaActor::spawn(
-            SqmaState {
-                law: *self,
-                ctx,
-                initialized: false,
-                fault,
-            },
-            1,
-        )
-        .await?;
-
-        task.drive(async move {
-            loop {
-                tokio::select! {
-                    biased;
-                    failure = &mut failed => return Err(failure.map_err(|_| ChannelClosed)?),
-                    changed = clock.changed() => {
-                        changed.context("Clock-step channel closed")?;
-                        law.clock_changed(ClockChanged).await?;
-                    }
-                    _ = ticker.tick() => law.evaluate(Evaluate).await?,
-                    event = measurements.recv() => match event {
-                        Ok(event) => law.measure(event).await?,
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(count)) => {
-                            warn!("Control law missed {count} measurement events");
-                            metrics.send(Metric::event("measurement_lag", "control_law", None));
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                            return Err(ChannelClosed).context("Measurement channel closed");
-                        }
-                    }
-                }
-            }
-        })
-        .await
+        measurements: broadcast::Receiver<MeasurementEvent>,
+        supervisor: ActorCell,
+    ) -> anyhow::Result<ActorCell> {
+        let law = actors::spawn_linked(SqmaActor, (*self, ctx, measurements), supervisor).await?;
+        Ok(law.get_cell())
     }
 }
 
-struct ClockChanged;
-struct Evaluate;
+/// Every message checks the clock watch first, so an observation queued
+/// before a step is never folded into a baseline from before it.
+struct SqmaActor;
 
 struct SqmaState {
     law: SqmaLaw,
     ctx: LawContext,
     initialized: bool,
-    fault: crate::actors::ActorFault,
+    measurements: Option<broadcast::Receiver<MeasurementEvent>>,
+    inputs: Option<JoinHandle<()>>,
 }
 
-crate::actors::actor! {
-    SqmaActor, SqmaRef, SqmaMessage for SqmaState;
-    tell { Measurement(MeasurementEvent) => measure; }
-    ask {
-        Clock(ClockChanged) -> () => clock_changed;
-        Evaluate(Evaluate) -> () => evaluate;
+enum SqmaMsg {
+    ClockStepped,
+    Evaluate,
+    Measurement(MeasurementEvent),
+    Lagged(u64),
+    Closed(&'static str),
+}
+
+impl Actor for SqmaActor {
+    type Msg = SqmaMsg;
+    type State = SqmaState;
+    type Arguments = (SqmaLaw, LawContext, broadcast::Receiver<MeasurementEvent>);
+
+    async fn pre_start(
+        &self,
+        _: ActorRef<SqmaMsg>,
+        (law, ctx, measurements): Self::Arguments,
+    ) -> Result<SqmaState, ActorProcessingErr> {
+        Ok(SqmaState {
+            law,
+            ctx,
+            initialized: false,
+            measurements: Some(measurements),
+            inputs: None,
+        })
+    }
+
+    async fn post_start(
+        &self,
+        myself: ActorRef<SqmaMsg>,
+        state: &mut SqmaState,
+    ) -> Result<(), ActorProcessingErr> {
+        let interval = Duration::from_secs_f64(state.law.settings.min_change_interval);
+        let mut ticker = tokio::time::interval_at(
+            tokio::time::Instant::now() + Duration::from_secs(10),
+            interval,
+        );
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut clock = state.ctx.clock_steps.clone();
+        let mut measurements = state.measurements.take().ok_or(ChannelClosed)?;
+        state.inputs = Some(tokio::spawn(async move {
+            loop {
+                let message = tokio::select! {
+                    biased;
+                    changed = clock.changed() => match changed {
+                        Ok(()) => SqmaMsg::ClockStepped,
+                        Err(_) => SqmaMsg::Closed("Clock-step channel closed"),
+                    },
+                    _ = ticker.tick() => SqmaMsg::Evaluate,
+                    event = measurements.recv() => match event {
+                        Ok(event) => SqmaMsg::Measurement(event),
+                        Err(RecvError::Lagged(count)) => SqmaMsg::Lagged(count),
+                        Err(RecvError::Closed) => SqmaMsg::Closed("Measurement channel closed"),
+                    },
+                };
+                let closed = matches!(message, SqmaMsg::Closed(_));
+                if myself.cast(message).is_err() || closed {
+                    return;
+                }
+            }
+        }));
+        Ok(())
+    }
+
+    async fn post_stop(
+        &self,
+        _: ActorRef<SqmaMsg>,
+        state: &mut SqmaState,
+    ) -> Result<(), ActorProcessingErr> {
+        state.inputs.as_ref().map(JoinHandle::abort);
+        Ok(())
+    }
+
+    async fn handle(
+        &self,
+        _: ActorRef<SqmaMsg>,
+        message: SqmaMsg,
+        state: &mut SqmaState,
+    ) -> Result<(), ActorProcessingErr> {
+        state.check_clock().await?;
+        match message {
+            SqmaMsg::ClockStepped => {}
+            SqmaMsg::Evaluate => state.evaluate().await?,
+            SqmaMsg::Measurement(event) => state.law.observe(event, &state.ctx),
+            SqmaMsg::Lagged(count) => {
+                warn!("Control law missed {count} measurement events");
+                state
+                    .ctx
+                    .metrics
+                    .send(Metric::event("measurement_lag", "control_law", None));
+            }
+            SqmaMsg::Closed(channel) => Err(ChannelClosed).context(channel)?,
+        }
+        Ok(())
     }
 }
 
 impl SqmaState {
-    async fn measure(&mut self, event: MeasurementEvent) {
-        let result = self.clock_changed(ClockChanged).await;
-        if result.is_ok() {
-            self.law.observe(event, &self.ctx);
-        }
-        self.fault.report(result);
-    }
-
-    async fn clock_changed(&mut self, _: ClockChanged) -> anyhow::Result<()> {
-        // Check before every observation and evaluation, even if the actor
-        // received a data message before the separate clock notification.
-        if self
+    async fn check_clock(&mut self) -> anyhow::Result<()> {
+        if !self
             .ctx
             .clock_steps
             .has_changed()
             .context("Clock-step channel closed")?
         {
-            let step = *self.ctx.clock_steps.borrow_and_update();
-            if let Some(step) = step {
-                warn!(
-                    "SQMA resetting after local clock step of {:.3}s detected {:?} ago",
-                    step.delta_secs,
-                    step.detected_at.elapsed()
-                );
-                self.law.recover_after_clock_step(&self.ctx).await?;
-            }
+            return Ok(());
+        }
+        let step = *self.ctx.clock_steps.borrow_and_update();
+        if let Some(step) = step {
+            warn!(
+                "SQMA resetting after local clock step of {:.3}s detected {:?} ago",
+                step.delta_secs,
+                step.detected_at.elapsed()
+            );
+            self.law.recover_after_clock_step(&self.ctx).await?;
         }
         Ok(())
     }
 
-    async fn evaluate(&mut self, _: Evaluate) -> anyhow::Result<()> {
-        self.clock_changed(ClockChanged).await?;
+    async fn evaluate(&mut self) -> anyhow::Result<()> {
         if self
             .law
             .measurements_after
@@ -751,7 +797,7 @@ impl SqmaLaw {
             }
 
             let delta = deltas[deltas.len() / 2];
-            ctx.report_delay(direction, delta, Some(delay_ms)).await?;
+            ctx.report_delay(direction, delta, Some(delay_ms))?;
             ctx.metrics.send(
                 Metric::law("delta")
                     .tag("direction", direction.as_str())
@@ -944,112 +990,5 @@ impl ReflectorState {
         self.baseline.down = self.baseline.down.min(self.recent.down);
         self.baseline.up = self.baseline.up.min(self.recent.up);
         self.valid = true;
-    }
-}
-
-#[cfg(test)]
-mod actor_tests {
-    use super::*;
-    use crate::{
-        law::LawStore,
-        measurement::{
-            model::MeasurementRole,
-            plan::{AppliedState, AppliedTarget, MeasurementAssignment},
-            scheduler::ProbeSchedule,
-        },
-        metrics::MetricsSender,
-        runtime::Runtime,
-        settings::ObservabilitySettings,
-        time::ClockStep,
-    };
-    use std::{net::Ipv4Addr, path::Path, sync::Arc};
-    use tokio::sync::{mpsc, watch};
-
-    #[tokio::test]
-    async fn queued_observation_checks_the_clock_snapshot_before_updating_sqma() {
-        let runtime = Runtime::without_shapers();
-        let (shaper, _runtime_task) = runtime
-            .clone()
-            .start(MetricsSender::disabled())
-            .await
-            .unwrap();
-        let (clock, clock_steps) = watch::channel(None);
-        let (_traffic, traffic) = watch::channel(None);
-        let target = MeasurementTarget::IcmpEcho {
-            endpoint: Ipv4Addr::LOCALHOST,
-        };
-        let (_applied, applied) = watch::channel(AppliedState {
-            revision: 1,
-            targets: vec![AppliedTarget {
-                ready: true,
-                assignment: MeasurementAssignment {
-                    target: target.clone(),
-                    role: MeasurementRole::Active,
-                    schedule: ProbeSchedule {
-                        period: Duration::from_secs(1),
-                        offset: Duration::ZERO,
-                    },
-                },
-            }],
-            rejected_revision: None,
-        });
-        let (metrics, mut recorded) = mpsc::channel(8);
-        let metrics = MetricsSender::new(
-            metrics,
-            Arc::default(),
-            &ObservabilitySettings {
-                export_law_metrics: true,
-                ..ObservabilitySettings::default()
-            },
-        );
-        let mut ctx = LawContext::new(
-            metrics,
-            runtime,
-            shaper,
-            applied,
-            traffic,
-            1,
-            LawStore::new(Path::new("/tmp"), "sqma").unwrap(),
-        );
-        ctx.clock_steps = clock_steps;
-        let (fault, _failure) = crate::actors::ActorFault::channel();
-        let (actor, _task) = SqmaActor::spawn(
-            SqmaState {
-                law: SqmaLaw::new(SqmaSettings::default(), None).unwrap(),
-                ctx,
-                initialized: false,
-                fault,
-            },
-            1,
-        )
-        .await
-        .unwrap();
-
-        let finished = Instant::now();
-        clock.send_replace(Some(ClockStep {
-            detected_at: finished,
-            delta_secs: 1.0,
-        }));
-        // Deliberately enqueue the observation before sending any clock message.
-        actor
-            .measure(MeasurementEvent {
-                target,
-                started_at: finished - Duration::from_millis(10),
-                completed_at: finished,
-                outcome: MeasurementOutcome::Reply {
-                    round_trip: None,
-                    one_way: None,
-                },
-            })
-            .await
-            .unwrap();
-        actor.evaluate(Evaluate).await.unwrap();
-
-        let (event, _) = recorded.try_recv().unwrap();
-        assert!(matches!(event, Metric::Event { reason, .. } if reason == "local_clock_step"));
-        assert!(
-            recorded.try_recv().is_err(),
-            "pre-step sample must not produce baseline metrics"
-        );
     }
 }

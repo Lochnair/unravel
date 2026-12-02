@@ -50,11 +50,13 @@ pub trait Law: Send {
     fn name(&self) -> &str;
     fn cadence(&self) -> Cadence;
 
-    async fn run(
+    /// Starts the law as an actor linked to `supervisor`.
+    async fn start(
         self: Box<Self>,
         ctx: LawContext,
         measurements: tokio::sync::broadcast::Receiver<crate::measurement::model::MeasurementEvent>,
-    ) -> anyhow::Result<()>;
+        supervisor: ractor::ActorCell,
+    ) -> anyhow::Result<ractor::ActorCell>;
 }
 
 pub(crate) fn build(

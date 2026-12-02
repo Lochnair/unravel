@@ -19,14 +19,20 @@ use std::{
 
 use anyhow::Context;
 use log::warn;
-use tokio::{sync::broadcast::error::RecvError, time};
+use ractor::{Actor, ActorCell, ActorProcessingErr, ActorRef};
+use tokio::{
+    sync::broadcast::{self, error::RecvError},
+    task::JoinHandle,
+    time,
+};
 
 use crate::{
+    actors,
     error::ChannelClosed,
     law::{Cadence, Law, LawContext},
     measurement::model::{MeasurementEvent, MeasurementOutcome, OneWayStatus},
     metrics::Metric,
-    runtime::{Direction, TrafficRates},
+    runtime::Direction,
 };
 
 pub(super) trait Backend: Send {
@@ -117,14 +123,8 @@ impl ScriptCtx<'_> {
         delay_ms: f64,
         threshold_ms: Option<f64>,
     ) -> anyhow::Result<()> {
-        let direction = parse_direction(direction)?;
-        tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(self.law.report_delay(
-                direction,
-                delay_ms,
-                threshold_ms,
-            ))
-        })
+        self.law
+            .report_delay(parse_direction(direction)?, delay_ms, threshold_ms)
     }
 
     pub fn base(&self, direction: &str) -> anyhow::Result<Option<f64>> {
@@ -317,80 +317,148 @@ impl Law for ScriptLaw {
         self.cadence.cadence
     }
 
-    async fn run(
-        self: Box<Self>,
+    async fn start(
+        mut self: Box<Self>,
         ctx: LawContext,
-        mut measurements: tokio::sync::broadcast::Receiver<MeasurementEvent>,
-    ) -> anyhow::Result<()> {
-        let period = self.cadence.timer;
-        let mut clock = ctx.clock_steps.clone();
-        let mut traffic = ctx.traffic.clone();
-        let metrics = ctx.metrics.clone();
-        let (fault, mut failed) = crate::actors::ActorFault::channel();
-        let (law, task) = ScriptActor::spawn(
-            ScriptState {
-                law: *self,
-                ctx,
-                started: Instant::now(),
-                fault,
-            },
-            1,
-        )
-        .await?;
-        task.drive(async move {
-            law.initialize(Initialize).await?;
-            let mut timer = period.map(|period| {
-                let mut timer = time::interval_at(time::Instant::now() + period, period);
-                timer.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
-                timer
-            });
-            loop {
-                tokio::select! {
-                    biased;
-                    failure = &mut failed => return Err(failure.map_err(|_| ChannelClosed)?),
-                    changed = clock.changed() => {
-                        changed.context("Clock-step channel closed")?;
-                        law.clock_changed(ClockChanged).await?;
-                    }
-                    changed = traffic.changed() => {
-                        changed.context("Traffic channel closed")?;
-                        law.traffic_changed(TrafficChanged).await?;
-                    }
-                    _ = tick(&mut timer) => law.tick(TimerTick).await?,
-                    event = measurements.recv() => match event {
-                        Ok(event) => law.measure(event).await?,
-                        Err(RecvError::Lagged(count)) => {
-                            warn!("Control law missed {count} measurement events");
-                            metrics.send(Metric::event("measurement_lag", "control_law", None));
-                        }
-                        Err(RecvError::Closed) => return Err(ChannelClosed).context("Measurement channel closed"),
-                    }
-                }
-            }
-        }).await
+        measurements: broadcast::Receiver<MeasurementEvent>,
+        supervisor: ActorCell,
+    ) -> anyhow::Result<ActorCell> {
+        let started = Instant::now();
+        let config = std::mem::take(&mut self.config);
+        self.call(&ctx, Event::Init(config))?;
+
+        let timer = self.cadence.timer.map(|period| {
+            let mut timer = time::interval_at(time::Instant::now() + period, period);
+            timer.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
+            timer
+        });
+        let state = ScriptState {
+            law: *self,
+            ctx,
+            started,
+            pending: Some((timer, measurements)),
+            inputs: None,
+        };
+        let law = actors::spawn_linked(ScriptActor, state, supervisor).await?;
+        Ok(law.get_cell())
     }
 }
 
-struct Initialize;
-struct ClockChanged;
-struct TrafficChanged;
-struct TimerTick;
+/// Clock steps and traffic samples are read from their watches before every
+/// hook, so the script sees them in order with the events around them.
+struct ScriptActor;
 
 struct ScriptState {
     law: ScriptLaw,
     ctx: LawContext,
     started: Instant,
-    fault: crate::actors::ActorFault,
+    /// The inputs, until `post_start` feeds them in.
+    pending: Option<(
+        Option<time::Interval>,
+        broadcast::Receiver<MeasurementEvent>,
+    )>,
+    inputs: Option<JoinHandle<()>>,
 }
 
-crate::actors::actor! {
-    ScriptActor, ScriptRef, ScriptMessage for ScriptState;
-    tell { Measurement(MeasurementEvent) => measure; }
-    ask {
-        Init(Initialize) -> () => initialize;
-        Clock(ClockChanged) -> () => clock_changed;
-        Traffic(TrafficChanged) -> () => traffic_changed;
-        Tick(TimerTick) -> () => tick;
+enum ScriptMsg {
+    ClockStepped,
+    TrafficSampled,
+    Timer,
+    Measurement(MeasurementEvent),
+    Lagged(u64),
+    Closed(&'static str),
+}
+
+impl Actor for ScriptActor {
+    type Msg = ScriptMsg;
+    type State = ScriptState;
+    type Arguments = ScriptState;
+
+    async fn pre_start(
+        &self,
+        _: ActorRef<ScriptMsg>,
+        state: ScriptState,
+    ) -> Result<ScriptState, ActorProcessingErr> {
+        Ok(state)
+    }
+
+    async fn post_start(
+        &self,
+        myself: ActorRef<ScriptMsg>,
+        state: &mut ScriptState,
+    ) -> Result<(), ActorProcessingErr> {
+        let (mut timer, mut measurements) = state.pending.take().ok_or(ChannelClosed)?;
+        let mut clock = state.ctx.clock_steps.clone();
+        let mut traffic = state.ctx.traffic.clone();
+        state.inputs = Some(tokio::spawn(async move {
+            loop {
+                let message = tokio::select! {
+                    biased;
+                    changed = clock.changed() => match changed {
+                        Ok(()) => ScriptMsg::ClockStepped,
+                        Err(_) => ScriptMsg::Closed("Clock-step channel closed"),
+                    },
+                    changed = traffic.changed() => match changed {
+                        Ok(()) => ScriptMsg::TrafficSampled,
+                        Err(_) => ScriptMsg::Closed("Traffic channel closed"),
+                    },
+                    _ = tick(&mut timer) => ScriptMsg::Timer,
+                    event = measurements.recv() => match event {
+                        Ok(event) => ScriptMsg::Measurement(event),
+                        Err(RecvError::Lagged(count)) => ScriptMsg::Lagged(count),
+                        Err(RecvError::Closed) => ScriptMsg::Closed("Measurement channel closed"),
+                    },
+                };
+                let closed = matches!(message, ScriptMsg::Closed(_));
+                if myself.cast(message).is_err() || closed {
+                    return;
+                }
+            }
+        }));
+        Ok(())
+    }
+
+    async fn post_stop(
+        &self,
+        _: ActorRef<ScriptMsg>,
+        state: &mut ScriptState,
+    ) -> Result<(), ActorProcessingErr> {
+        state.inputs.as_ref().map(JoinHandle::abort);
+        Ok(())
+    }
+
+    async fn handle(
+        &self,
+        _: ActorRef<ScriptMsg>,
+        message: ScriptMsg,
+        state: &mut ScriptState,
+    ) -> Result<(), ActorProcessingErr> {
+        state.catch_up()?;
+        match message {
+            ScriptMsg::ClockStepped | ScriptMsg::TrafficSampled => {}
+            ScriptMsg::Timer => {
+                let now = state.since_start(Instant::now());
+                state.law.call(&state.ctx, Event::Timer(now))?;
+            }
+            ScriptMsg::Measurement(event) => {
+                let sample = measurement(
+                    &event,
+                    &state.ctx,
+                    state.since_start(event.started_at),
+                    state.since_start(event.completed_at),
+                );
+                state.law.call(&state.ctx, Event::Measurement(sample))?;
+            }
+            ScriptMsg::Lagged(count) => {
+                warn!("Control law missed {count} measurement events");
+                state
+                    .ctx
+                    .metrics
+                    .send(Metric::event("measurement_lag", "control_law", None));
+            }
+            ScriptMsg::Closed(channel) => Err(ChannelClosed).context(channel)?,
+        }
+        Ok(())
     }
 }
 
@@ -402,70 +470,31 @@ impl ScriptState {
         }
     }
 
-    async fn initialize(&mut self, _: Initialize) -> anyhow::Result<()> {
-        self.started = Instant::now();
-        let config = std::mem::take(&mut self.law.config);
-        self.law.call(&self.ctx, Event::Init(config))
-    }
-
-    async fn clock_changed(&mut self, _: ClockChanged) -> anyhow::Result<()> {
-        if self
-            .ctx
-            .clock_steps
-            .has_changed()
-            .context("Clock-step channel closed")?
-            && self.ctx.clock_steps.borrow_and_update().is_some()
+    fn catch_up(&mut self) -> anyhow::Result<()> {
+        let clock = &mut self.ctx.clock_steps;
+        if clock.has_changed().context("Clock-step channel closed")?
+            && clock.borrow_and_update().is_some()
         {
             self.law.call(&self.ctx, Event::ClockStep)?;
         }
-        Ok(())
-    }
-
-    async fn traffic_changed(&mut self, _: TrafficChanged) -> anyhow::Result<()> {
-        self.clock_changed(ClockChanged).await?;
-        if self
-            .ctx
-            .traffic
-            .has_changed()
-            .context("Traffic channel closed")?
-        {
-            let sample: Option<TrafficRates> = *self.ctx.traffic.borrow_and_update();
-            if let Some(sample) = sample {
-                self.law.call(
-                    &self.ctx,
-                    Event::Traffic(Traffic {
-                        t: self.since_start(sample.sampled_at),
-                        download_kbps: sample.rx_kbps,
-                        upload_kbps: sample.tx_kbps,
-                    }),
-                )?;
-            }
+        let traffic = &mut self.ctx.traffic;
+        if !traffic.has_changed().context("Traffic channel closed")? {
+            return Ok(());
+        }
+        let sample = *traffic.borrow_and_update();
+        if let Some(sample) = sample {
+            let traffic = Traffic {
+                t: self.since_start(sample.sampled_at),
+                download_kbps: sample.rx_kbps,
+                upload_kbps: sample.tx_kbps,
+            };
+            self.law.call(&self.ctx, Event::Traffic(traffic))?;
         }
         Ok(())
-    }
-
-    async fn tick(&mut self, _: TimerTick) -> anyhow::Result<()> {
-        self.traffic_changed(TrafficChanged).await?;
-        self.law
-            .call(&self.ctx, Event::Timer(self.since_start(Instant::now())))
-    }
-
-    async fn measure(&mut self, event: MeasurementEvent) {
-        let result = async {
-            self.traffic_changed(TrafficChanged).await?;
-            let sample = measurement(
-                &event,
-                &self.ctx,
-                self.since_start(event.started_at),
-                self.since_start(event.completed_at),
-            );
-            self.law.call(&self.ctx, Event::Measurement(sample))
-        }
-        .await;
-        self.fault.report(result);
     }
 }
 
+/// Waits for the next timer tick, or forever without a timer.
 async fn tick(timer: &mut Option<time::Interval>) {
     match timer {
         Some(timer) => {

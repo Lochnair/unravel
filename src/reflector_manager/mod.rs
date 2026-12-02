@@ -17,12 +17,18 @@ use crate::{
 use evidence::{Assessment, Evidence, Qualifications, WINDOW};
 use inventory::InventoryGroup;
 use log::{debug, info, warn};
+use ractor::{Actor, ActorCell, ActorProcessingErr, ActorRef};
 use std::{
     mem::discriminant,
     net::IpAddr,
     time::{Duration, Instant},
 };
-use tokio::sync::{broadcast, watch};
+use tokio::{
+    sync::{broadcast, watch},
+    task::JoinHandle,
+};
+
+use crate::actors;
 
 /// Protocol preference is the target's variant order, and only breaks ties
 /// within a class's RTT shortlist.
@@ -328,25 +334,104 @@ pub(crate) struct ReflectorInputs {
     measurements: broadcast::Receiver<MeasurementEvent>,
 }
 
-struct AppliedPlanChanged;
-struct Maintenance;
-struct MeasurementLag(u64);
+/// The manager, reading the applied plan from its watch before each pass.
+struct ReflectorActor;
 
 struct ReflectorState {
     manager: ReflectorManager,
     applied: watch::Receiver<AppliedState>,
-    fault: crate::actors::ActorFault,
+    /// The measurements, until `post_start` feeds them in.
+    measurements: Option<broadcast::Receiver<MeasurementEvent>>,
+    inputs: Vec<JoinHandle<()>>,
 }
 
-crate::actors::actor! {
-    ReflectorActor, ReflectorRef, ReflectorMessage for ReflectorState;
-    tell {
-        Measurement(MeasurementEvent) => measurement;
-        Lag(MeasurementLag) => lag;
+enum ReflectorMsg {
+    PlanApplied,
+    Maintenance,
+    Measurement(MeasurementEvent),
+    Lagged(u64),
+    Closed,
+}
+
+impl Actor for ReflectorActor {
+    type Msg = ReflectorMsg;
+    type State = ReflectorState;
+    type Arguments = ReflectorState;
+
+    async fn pre_start(
+        &self,
+        _: ActorRef<ReflectorMsg>,
+        state: ReflectorState,
+    ) -> Result<ReflectorState, ActorProcessingErr> {
+        Ok(state)
     }
-    ask {
-        Applied(AppliedPlanChanged) -> () => plan_changed;
-        Maintain(Maintenance) -> () => maintenance;
+
+    async fn post_start(
+        &self,
+        myself: ActorRef<ReflectorMsg>,
+        state: &mut ReflectorState,
+    ) -> Result<(), ActorProcessingErr> {
+        let mut plan = state.applied.clone();
+        let mut measurements = state.measurements.take().ok_or(ChannelClosed)?;
+        let maintenance =
+            myself.send_interval(Duration::from_secs(1), || ReflectorMsg::Maintenance);
+        let inputs = tokio::spawn(async move {
+            loop {
+                let message = tokio::select! {
+                    biased;
+                    changed = plan.changed() => match changed {
+                        Ok(()) => ReflectorMsg::PlanApplied,
+                        Err(_) => ReflectorMsg::Closed,
+                    },
+                    event = measurements.recv() => match event {
+                        Ok(event) => ReflectorMsg::Measurement(event),
+                        Err(broadcast::error::RecvError::Lagged(count)) => ReflectorMsg::Lagged(count),
+                        Err(broadcast::error::RecvError::Closed) => ReflectorMsg::Closed,
+                    },
+                };
+                let closed = matches!(message, ReflectorMsg::Closed);
+                if myself.cast(message).is_err() || closed {
+                    return;
+                }
+            }
+        });
+        state.inputs = vec![maintenance, inputs];
+        Ok(())
+    }
+
+    async fn post_stop(
+        &self,
+        _: ActorRef<ReflectorMsg>,
+        state: &mut ReflectorState,
+    ) -> Result<(), ActorProcessingErr> {
+        state.inputs.iter().for_each(JoinHandle::abort);
+        Ok(())
+    }
+
+    async fn handle(
+        &self,
+        _: ActorRef<ReflectorMsg>,
+        message: ReflectorMsg,
+        state: &mut ReflectorState,
+    ) -> Result<(), ActorProcessingErr> {
+        match message {
+            ReflectorMsg::Measurement(event) => state.manager.observe(event),
+            ReflectorMsg::Lagged(count) => {
+                warn!("Reflector manager missed {count} measurements");
+                state.manager.metrics.send(Metric::event(
+                    "measurement_lag",
+                    "reflector_manager",
+                    None,
+                ));
+            }
+            ReflectorMsg::PlanApplied | ReflectorMsg::Maintenance => {}
+            ReflectorMsg::Closed => return Err(ChannelClosed.into()),
+        }
+        // A closed channel still holds its last value.
+        if state.applied.has_changed().unwrap_or(true) {
+            state.manager.applied_state = state.applied.borrow_and_update().clone();
+        }
+        Ok(state.manager.evaluate()?)
     }
 }
 
@@ -359,39 +444,6 @@ impl ReflectorInputs {
             applied,
             measurements,
         }
-    }
-}
-
-impl ReflectorState {
-    async fn measurement(&mut self, event: MeasurementEvent) {
-        self.manager.observe(event);
-        let result = self.refresh(false);
-        self.fault.report(result);
-    }
-
-    async fn lag(&mut self, MeasurementLag(count): MeasurementLag) {
-        warn!("Reflector manager missed {count} measurements");
-        self.manager
-            .metrics
-            .send(Metric::event("measurement_lag", "reflector_manager", None));
-        let result = self.refresh(false);
-        self.fault.report(result);
-    }
-
-    async fn plan_changed(&mut self, _: AppliedPlanChanged) -> anyhow::Result<()> {
-        self.refresh(true)
-    }
-
-    async fn maintenance(&mut self, _: Maintenance) -> anyhow::Result<()> {
-        self.refresh(false)
-    }
-
-    fn refresh(&mut self, changed: bool) -> anyhow::Result<()> {
-        // A closed channel still holds its last value.
-        if changed || self.applied.has_changed().unwrap_or(true) {
-            self.manager.applied_state = self.applied.borrow_and_update().clone();
-        }
-        self.manager.evaluate()
     }
 }
 
@@ -651,45 +703,73 @@ impl ReflectorManager {
         Ok(())
     }
 
-    pub(crate) async fn run(self, inputs: ReflectorInputs) -> anyhow::Result<()> {
-        let mut applied = inputs.applied.clone();
-        let mut measurements = inputs.measurements;
-        let (fault, mut failed) = crate::actors::ActorFault::channel();
-        let (manager, task) = ReflectorActor::spawn(
-            ReflectorState {
-                manager: self,
-                applied: inputs.applied,
-                fault,
-            },
-            1,
-        )
-        .await?;
-        let mut timer = tokio::time::interval(Duration::from_secs(1));
-        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        task.drive(async move {
-            loop {
-                tokio::select! {
-                    biased;
-                    error = &mut failed => return Err(error.map_err(|_| ChannelClosed)?),
-                    changed = applied.changed() => {
-                        changed.map_err(|_| ChannelClosed)?;
-                        manager.plan_changed(AppliedPlanChanged).await?;
-                    }
-                    _ = timer.tick() => manager.maintenance(Maintenance).await?,
-                    event = measurements.recv() => match event {
-                        Ok(event) => manager.measurement(event).await?,
-                        Err(broadcast::error::RecvError::Lagged(count)) => manager.lag(MeasurementLag(count)).await?,
-                        Err(broadcast::error::RecvError::Closed) => return Err(ChannelClosed.into()),
-                    }
-                }
-            }
-        }).await
+    /// Starts the manager as an actor linked to `supervisor`.
+    pub(crate) async fn start(
+        self,
+        ReflectorInputs {
+            applied,
+            measurements,
+        }: ReflectorInputs,
+        supervisor: ActorCell,
+    ) -> anyhow::Result<ActorCell> {
+        let state = ReflectorState {
+            manager: self,
+            applied,
+            measurements: Some(measurements),
+            inputs: Vec::new(),
+        };
+        let manager = actors::spawn_linked(ReflectorActor, state, supervisor).await?;
+        Ok(manager.get_cell())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ractor::SupervisionEvent;
+    use tokio::sync::oneshot;
+
+    /// Stands in for the app's supervisor, passing on why the manager failed.
+    struct Probe;
+
+    impl Actor for Probe {
+        type Msg = ();
+        type State = Option<oneshot::Sender<anyhow::Error>>;
+        type Arguments = oneshot::Sender<anyhow::Error>;
+
+        async fn pre_start(
+            &self,
+            _: ActorRef<()>,
+            failed: Self::Arguments,
+        ) -> Result<Self::State, ActorProcessingErr> {
+            Ok(Some(failed))
+        }
+
+        async fn handle_supervisor_evt(
+            &self,
+            _: ActorRef<()>,
+            event: SupervisionEvent,
+            failed: &mut Self::State,
+        ) -> Result<(), ActorProcessingErr> {
+            if let SupervisionEvent::ActorFailed(_, error) = event
+                && let Some(failed) = failed.take()
+            {
+                let _ = failed.send(actors::error(error));
+            }
+            Ok(())
+        }
+    }
+
+    /// Starts `manager` under a [`Probe`], returning the manager and how it fails.
+    async fn start(
+        manager: ReflectorManager,
+        inputs: ReflectorInputs,
+    ) -> (ActorCell, oneshot::Receiver<anyhow::Error>) {
+        let (failed, failure) = oneshot::channel();
+        let (probe, _) = Actor::spawn(None, Probe, failed).await.unwrap();
+        let manager = manager.start(inputs, probe.get_cell()).await.unwrap();
+        (manager, failure)
+    }
 
     struct Worker {
         manager: ReflectorManager,
@@ -742,10 +822,11 @@ mod tests {
             rejected_revision: Some(revision),
             ..AppliedState::default()
         });
-        let error = tokio::time::timeout(Duration::from_secs(2), manager.run(inputs))
+        let (_manager, failure) = start(manager, inputs).await;
+        let error = tokio::time::timeout(Duration::from_secs(2), failure)
             .await
             .unwrap()
-            .unwrap_err();
+            .unwrap();
         assert_eq!(error.to_string(), "engine rejected reflector plan 1");
     }
 
@@ -759,17 +840,16 @@ mod tests {
             measurements,
         } = worker();
         drop(measurements);
-        let error = tokio::time::timeout(Duration::from_secs(2), manager.run(inputs))
+        let (_manager, failure) = start(manager, inputs).await;
+        let error = tokio::time::timeout(Duration::from_secs(2), failure)
             .await
             .unwrap()
-            .unwrap_err();
+            .unwrap();
         assert!(error.is::<ChannelClosed>(), "{error:#}");
     }
 
     #[tokio::test]
-    async fn cancelling_worker_releases_the_plan_sender() {
-        use std::{future::Future, task::Poll};
-
+    async fn stopping_worker_releases_the_plan_sender() {
         let Worker {
             manager,
             inputs,
@@ -778,11 +858,8 @@ mod tests {
             measurements: _measurements,
         } = worker();
         desired.borrow_and_update();
-        {
-            let mut task = std::pin::pin!(manager.run(inputs));
-            let started = std::future::poll_fn(|cx| Poll::Ready(task.as_mut().poll(cx))).await;
-            assert!(started.is_pending());
-        }
+        let (manager, _failure) = start(manager, inputs).await;
+        manager.stop(None);
         assert!(
             tokio::time::timeout(Duration::from_secs(2), desired.changed())
                 .await

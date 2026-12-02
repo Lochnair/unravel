@@ -11,19 +11,25 @@ use super::{
     plan::{AppliedState, AppliedTarget, MeasurementPlan},
     scheduler::ProbeScheduler,
 };
+use ractor::{Actor, ActorCell, ActorProcessingErr, ActorRef};
+
 use crate::{
-    error::ChannelClosed, metrics::Metric, metrics::MetricsSender, settings::NetworkSettings,
-    time::ClockStep,
+    actors, error::ChannelClosed, metrics::Metric, metrics::MetricsSender,
+    settings::NetworkSettings, time::ClockStep,
 };
 use log::{trace, warn};
 use std::{
     collections::{BTreeMap, HashSet},
     future::Future,
     pin::Pin,
-    task::{Context, Poll},
+    sync::Arc,
+    task::{Context, Poll, Wake, Waker},
     time::Instant,
 };
-use tokio::sync::{broadcast, watch};
+use tokio::{
+    sync::{Notify, broadcast, watch},
+    task::JoinHandle,
+};
 
 /// The sole task that owns protocol execution and all probe scheduling.
 pub struct MeasurementEngine {
@@ -47,67 +53,153 @@ pub struct MeasurementEngine {
     metrics: MetricsSender,
 }
 
-struct SocketReady;
-struct PlanChanged;
-struct ClockChanged;
-struct CloseSessions;
+/// The engine, polled whenever a socket or timer it registered wakes it.
+struct EngineActor;
 
 struct EngineState {
     engine: MeasurementEngine,
-    waker: std::task::Waker,
+    waker: Waker,
+    ready: Arc<Notify>,
+    done: watch::Sender<bool>,
+    inputs: Option<JoinHandle<()>>,
 }
 
-struct SocketWake(std::sync::Arc<tokio::sync::Notify>);
+enum EngineMsg {
+    SocketReady,
+    PlanChanged,
+    ClockStepped,
+    Closed,
+}
 
-impl std::task::Wake for SocketWake {
-    fn wake(self: std::sync::Arc<Self>) {
+/// Turns socket and timer wakeups into `SocketReady` mail.
+struct SocketWake(Arc<Notify>);
+
+impl Wake for SocketWake {
+    fn wake(self: Arc<Self>) {
         self.0.notify_one();
     }
 
-    fn wake_by_ref(self: &std::sync::Arc<Self>) {
+    fn wake_by_ref(self: &Arc<Self>) {
         self.0.notify_one();
     }
 }
 
-crate::actors::actor! {
-    EngineActor, EngineRef, EngineMessage for EngineState;
-    tell {}
-    ask {
-        SocketReady(SocketReady) -> () => poll;
-        PlanChanged(PlanChanged) -> () => accept_plan;
-        ClockChanged(ClockChanged) -> () => sync_clock;
-        CloseSessions(CloseSessions) -> () => close_sessions;
+impl Actor for EngineActor {
+    type Msg = EngineMsg;
+    type State = EngineState;
+    type Arguments = EngineState;
+
+    async fn pre_start(
+        &self,
+        _: ActorRef<EngineMsg>,
+        state: EngineState,
+    ) -> Result<EngineState, ActorProcessingErr> {
+        Ok(state)
+    }
+
+    async fn post_start(
+        &self,
+        myself: ActorRef<EngineMsg>,
+        state: &mut EngineState,
+    ) -> Result<(), ActorProcessingErr> {
+        let mut clock_steps = state.engine.clock_steps.clone();
+        let mut desired = state.engine.desired.clone();
+        let mut stop = state.engine.stop.clone();
+        let ready = Arc::clone(&state.ready);
+        // The first poll registers the sockets' and timers' wakers.
+        ready.notify_one();
+        state.inputs = Some(tokio::spawn(async move {
+            loop {
+                // A closed watch wakes the engine too, and the handler that
+                // reads it fails.
+                let message = tokio::select! {
+                    biased;
+                    stopped = stop.wait_for(|stop| *stop) => {
+                        match stopped {
+                            Ok(_) => myself.stop(None),
+                            Err(_) => {
+                                let _ = myself.cast(EngineMsg::Closed);
+                            }
+                        }
+                        return;
+                    }
+                    _ = clock_steps.changed() => EngineMsg::ClockStepped,
+                    _ = desired.changed() => EngineMsg::PlanChanged,
+                    () = ready.notified() => EngineMsg::SocketReady,
+                };
+                if myself.cast(message).is_err() {
+                    return;
+                }
+            }
+        }));
+        Ok(())
+    }
+
+    /// ractor skips `post_stop` after a failed handler, so `handle` shuts
+    /// the sessions down itself then.
+    async fn post_stop(
+        &self,
+        _: ActorRef<EngineMsg>,
+        state: &mut EngineState,
+    ) -> Result<(), ActorProcessingErr> {
+        state.shut_down().await;
+        Ok(())
+    }
+
+    async fn handle(
+        &self,
+        _: ActorRef<EngineMsg>,
+        message: EngineMsg,
+        state: &mut EngineState,
+    ) -> Result<(), ActorProcessingErr> {
+        let handled = state.handle(message);
+        if handled.is_err() {
+            state.shut_down().await;
+        }
+        Ok(handled?)
     }
 }
 
 impl EngineState {
-    async fn poll(&mut self, _: SocketReady) -> anyhow::Result<()> {
-        let mut cx = Context::from_waker(&self.waker);
-        match self.engine.poll_progress(&mut cx) {
-            Poll::Ready(result) => result,
-            Poll::Pending => Ok(()),
+    fn handle(&mut self, message: EngineMsg) -> anyhow::Result<()> {
+        match message {
+            EngineMsg::SocketReady => {
+                let mut cx = Context::from_waker(&self.waker);
+                match self.engine.poll_progress(&mut cx) {
+                    Poll::Ready(result) => result,
+                    Poll::Pending => Ok(()),
+                }
+            }
+            EngineMsg::PlanChanged => {
+                self.engine.sync_clock()?;
+                if !self
+                    .engine
+                    .desired
+                    .has_changed()
+                    .map_err(|_| ChannelClosed)?
+                {
+                    return Ok(());
+                }
+                let plan = self.engine.desired.borrow_and_update().clone();
+                let revision = plan.revision;
+                if let Err(error) = self.engine.apply(plan) {
+                    warn!("Rejected measurement plan {revision}: {error:#}");
+                    self.engine.rejected_revision = Some(revision);
+                    self.engine.publish_status();
+                }
+                Ok(())
+            }
+            EngineMsg::ClockStepped => self.engine.sync_clock(),
+            EngineMsg::Closed => Err(ChannelClosed.into()),
         }
     }
 
-    async fn accept_plan(&mut self, _: PlanChanged) -> anyhow::Result<()> {
-        self.engine.sync_clock()?;
-        let plan = self.engine.desired.borrow_and_update().clone();
-        let revision = plan.revision;
-        if let Err(error) = self.engine.apply(plan) {
-            warn!("Rejected measurement plan {revision}: {error:#}");
-            self.engine.rejected_revision = Some(revision);
-            self.engine.publish_status();
+    async fn shut_down(&mut self) {
+        if let Some(inputs) = self.inputs.take() {
+            inputs.abort();
+            self.engine.shutdown().await;
+            self.done.send_replace(true);
         }
-        Ok(())
-    }
-
-    async fn sync_clock(&mut self, _: ClockChanged) -> anyhow::Result<()> {
-        self.engine.sync_clock()
-    }
-
-    async fn close_sessions(&mut self, _: CloseSessions) -> anyhow::Result<()> {
-        self.engine.shutdown().await;
-        Ok(())
     }
 }
 
@@ -416,45 +508,23 @@ impl MeasurementEngine {
         }
     }
 
-    pub async fn run(self) -> anyhow::Result<()> {
-        let mut desired = self.desired.clone();
-        let mut stop = self.stop.clone();
-        let mut clock_steps = self.clock_steps.clone();
-        let ready = std::sync::Arc::new(tokio::sync::Notify::new());
-        let waker = std::task::Waker::from(std::sync::Arc::new(SocketWake(ready.clone())));
-        ready.notify_one();
-        let (engine, task) = EngineActor::spawn(
-            EngineState {
-                engine: self,
-                waker,
-            },
-            1,
-        )
-        .await?;
-        task.drive(async move {
-            let result: anyhow::Result<()> = async {
-                while !*stop.borrow() {
-                    tokio::select! {
-                        biased;
-                        changed = clock_steps.changed() => {
-                            changed.map_err(|_| ChannelClosed)?;
-                            engine.sync_clock(ClockChanged).await?;
-                        }
-                        changed = desired.changed() => {
-                            changed.map_err(|_| ChannelClosed)?;
-                            engine.accept_plan(PlanChanged).await?;
-                        }
-                        changed = stop.changed() => { changed.map_err(|_| ChannelClosed)?; }
-                        _ = ready.notified() => engine.poll(SocketReady).await?,
-                    }
-                }
-                Ok(())
-            }
-            .await;
-            let closed = engine.close_sessions(CloseSessions).await;
-            result.and(closed)
-        })
-        .await
+    /// Starts the engine as an actor linked to `supervisor`. It measures
+    /// until `stop` is set, then shuts its sessions down and sets `done`.
+    pub(crate) async fn start(
+        self,
+        done: watch::Sender<bool>,
+        supervisor: ActorCell,
+    ) -> anyhow::Result<ActorCell> {
+        let ready = Arc::new(Notify::new());
+        let state = EngineState {
+            engine: self,
+            waker: Waker::from(Arc::new(SocketWake(Arc::clone(&ready)))),
+            ready,
+            done,
+            inputs: None,
+        };
+        let engine = actors::spawn_linked(EngineActor, state, supervisor).await?;
+        Ok(engine.get_cell())
     }
 
     fn sync_clock(&mut self) -> anyhow::Result<()> {

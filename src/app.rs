@@ -5,33 +5,33 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
-use crate::diagnostics::{self, CsvWriter};
-use crate::error::ChannelClosed;
+use crate::actors;
+use crate::diagnostics::{self, CsvWriter, WriterSlot};
 use crate::law::{self, Law, LawContext, LawStore};
 use crate::measurement::{
     engine::MeasurementEngine,
     model::MeasurementEvent,
     plan::{AppliedState, MeasurementPlan},
 };
-use crate::metrics::{Metric, Metrics, MetricsSender};
+use crate::metrics::{Metric, Metrics, MetricsMsg, MetricsSender};
 use crate::platform::{Platform, PlatformOps};
 use crate::reflector_manager::{self, ReflectorInputs, ReflectorManager};
-use crate::runtime::{Direction, RestoreShaping, Runtime, RuntimeRef, SetRate, TrafficRates};
+use crate::runtime::{Direction, Runtime, RuntimeMsg, RuntimeRef, TrafficRates};
 use crate::settings::Settings;
 use ::log::{error, info};
 use anyhow::Context;
-use std::future::Future;
+use ractor::{
+    Actor, ActorCell, ActorId, ActorProcessingErr, ActorRef, RpcReplyPort, SupervisionEvent,
+};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU32;
 use std::time::Duration;
-use tokio::{
-    sync::{broadcast, mpsc, watch},
-    task::{JoinError, JoinSet},
-};
+use tokio::sync::{broadcast, mpsc, watch};
 
 const SINK_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
-type TaskResult = (&'static str, anyhow::Result<()>);
+const WORKER_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct PreparedWorkers {
     engine: MeasurementEngine,
@@ -53,12 +53,13 @@ struct PreparedLaw {
 }
 
 impl PreparedLaw {
-    async fn run(
+    async fn start(
         self,
         runtime: Arc<Runtime>,
         requests: RuntimeRef,
         metrics: MetricsSender,
-    ) -> anyhow::Result<()> {
+        supervisor: ActorCell,
+    ) -> anyhow::Result<ActorCell> {
         let Self {
             law,
             measurements,
@@ -67,7 +68,7 @@ impl PreparedLaw {
             num_reflectors,
             store,
         } = self;
-        law.run(
+        law.start(
             LawContext::new(
                 metrics,
                 runtime,
@@ -78,6 +79,7 @@ impl PreparedLaw {
                 store,
             ),
             measurements,
+            supervisor,
         )
         .await
     }
@@ -86,8 +88,8 @@ impl PreparedLaw {
 pub(crate) struct App {
     runtime: Arc<Runtime>,
     prepared: PreparedWorkers,
-    exporter: Option<Metrics>,
-    csv_writer: Option<CsvWriter>,
+    exporter: Option<ActorRef<MetricsMsg>>,
+    csv_writer: Option<(WriterSlot, CsvWriter)>,
     metrics: MetricsSender,
     dry_run: bool,
     measurement_stop: watch::Sender<bool>,
@@ -100,7 +102,7 @@ pub(crate) struct ValidatedConfig {
     inventory: Vec<crate::measurement::model::MeasurementTarget>,
     law: Box<dyn Law>,
     cadence: law::Cadence,
-    records: Option<mpsc::Receiver<diagnostics::DiagnosticRecord>>,
+    records: Option<WriterSlot>,
 }
 
 impl ValidatedConfig {
@@ -118,7 +120,7 @@ impl ValidatedConfig {
             .unzip();
         let law = law::build(&settings, diagnostics)?;
         // A law that kept no sender writes no statistics.
-        let records = records.filter(|records| !records.is_closed());
+        let records = records.filter(WriterSlot::has_sender);
         let cadence = law.cadence();
         // Both periods drive timers that panic on a zero or unrepresentable
         // interval, so a law returning one is rejected here.
@@ -170,7 +172,7 @@ impl App {
                 tokio::fs::create_dir_all(&folder)
                     .await
                     .with_context(|| format!("Creating output folder {}", folder.display()))?;
-                Some(CsvWriter::open(&folder, records).await?)
+                Some((records, CsvWriter::open(&folder).await?))
             }
             None => None,
         };
@@ -191,17 +193,12 @@ impl App {
 
         let (metrics, exporter) = if settings.observability.enabled {
             let dropped = Arc::new(AtomicU32::new(0));
-            let (tx, rx) = mpsc::channel(1000);
-            let exporter = Metrics::new(
-                settings.clone(),
-                instance,
-                law.name(),
-                rx,
-                Arc::clone(&dropped),
-            )
-            .await?;
+            let exporter = Metrics::new(settings.clone(), instance, law.name())
+                .await?
+                .start(Arc::clone(&dropped))
+                .await?;
             (
-                MetricsSender::new(tx, dropped, &settings.observability),
+                MetricsSender::new(exporter.clone(), dropped, &settings.observability),
                 Some(exporter),
             )
         } else {
@@ -271,90 +268,36 @@ impl App {
         let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
         let mut sigterm =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-        let (requests, mut runtime_task) = self.runtime.clone().start(self.metrics.clone()).await?;
-        let (exited, mut exits) = mpsc::unbounded_channel();
-        let (supervisor, task) = SupervisorActor::spawn(
-            Supervisor {
-                prepared: Some(self),
-                active: None,
-                requests,
-                exited,
-                workers: JoinSet::new(),
-                sinks: JoinSet::new(),
-                restore_required: false,
-            },
-            1,
-        )
-        .await?;
-        let parent = supervisor.actor.get_cell();
-        task.drive(async move {
-            let primary = tokio::select! {
-                biased;
-                signal = sigint.recv() => signal.context("SIGINT stream closed").map(|_| ()),
-                signal = sigterm.recv() => signal.context("SIGTERM stream closed").map(|_| ()),
-                stopped = runtime_task.wait() => {
-                    stopped.and_then(|()| Err(anyhow::anyhow!("runtime actor stopped unexpectedly")))
-                }
-                outcome = async {
-                    supervisor.boot(Boot(parent.clone())).await?;
-                    let warmup = tokio::time::sleep(Duration::from_secs(2));
-                    tokio::pin!(warmup);
-                    let mut warming_up = true;
-                    loop {
-                        tokio::select! {
-                            biased;
-                            exit = exits.recv() => {
-                                supervisor.worker_exited(exit.ok_or(ChannelClosed)?).await?;
-                            }
-                            _ = &mut warmup, if warming_up => {
-                                supervisor.activate(Activate(parent.clone())).await?;
-                                warming_up = false;
-                            }
-                        }
-                    }
-                } => outcome,
-            };
-
-            supervisor.stop(Stop(primary)).await
-        }).await
+        let (failures, mut failed) = mpsc::unbounded_channel();
+        let (supervisor, task) = Actor::spawn(None, Supervisor, (self, failures))
+            .await
+            .map_err(|error| anyhow::anyhow!("Starting the supervisor: {error}"))?;
+        let primary = tokio::select! {
+            biased;
+            signal = sigint.recv() => signal.context("SIGINT stream closed").map(|_| ()),
+            signal = sigterm.recv() => signal.context("SIGTERM stream closed").map(|_| ()),
+            Some(failure) = failed.recv() => Err(failure),
+            outcome = async {
+                actors::reply(ractor::call!(supervisor, SupervisorMsg::Boot))??;
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                actors::reply(ractor::call!(supervisor, SupervisorMsg::Activate))??;
+                std::future::pending().await
+            } => outcome,
+        };
+        let stopped = actors::reply(ractor::call!(supervisor, SupervisorMsg::Stop, primary));
+        supervisor.stop(None);
+        task.await.context("Joining the supervisor")?;
+        stopped?
     }
 }
 
-struct Boot(crate::actors::Parent);
-struct Activate(crate::actors::Parent);
-struct Stop(anyhow::Result<()>);
+/// Owns the workers, each an actor linked to it, and stops them in order.
+struct Supervisor;
 
-#[derive(Clone, Copy)]
-enum WorkerExited {
-    Worker,
-    Sink,
-}
-
-struct NotifyExit {
-    exited: mpsc::UnboundedSender<WorkerExited>,
-    kind: WorkerExited,
-    parent: crate::actors::Parent,
-}
-
-impl Drop for NotifyExit {
-    fn drop(&mut self) {
-        let _ = self.exited.send(self.kind);
-    }
-}
-
-impl NotifyExit {
-    fn spawn(
-        self,
-        group: &mut JoinSet<TaskResult>,
-        name: &'static str,
-        task: impl Future<Output = anyhow::Result<()>> + Send + 'static,
-    ) {
-        group.spawn(async move {
-            let parent = self.parent.clone();
-            let _notify = self;
-            (name, crate::actors::PARENT.scope(parent, task).await)
-        });
-    }
+enum SupervisorMsg {
+    Boot(RpcReplyPort<anyhow::Result<()>>),
+    Activate(RpcReplyPort<anyhow::Result<()>>),
+    Stop(anyhow::Result<()>, RpcReplyPort<anyhow::Result<()>>),
 }
 
 struct ActiveApp {
@@ -365,29 +308,107 @@ struct ActiveApp {
     measurement_done: watch::Receiver<bool>,
 }
 
-struct Supervisor {
+struct SupervisorState {
     prepared: Option<App>,
     active: Option<ActiveApp>,
     requests: RuntimeRef,
-    exited: mpsc::UnboundedSender<WorkerExited>,
-    workers: JoinSet<TaskResult>,
-    sinks: JoinSet<TaskResult>,
+    /// Where a worker's failure goes, to stop the daemon.
+    failures: mpsc::UnboundedSender<anyhow::Error>,
+    names: HashMap<ActorId, &'static str>,
+    workers: Vec<ActorCell>,
+    sinks: Vec<ActorCell>,
+    stopping: bool,
     restore_required: bool,
 }
 
-crate::actors::actor! {
-    SupervisorActor, SupervisorRef, SupervisorMessage for Supervisor;
-    tell {}
-    ask {
-        Boot(Boot) -> () => boot;
-        Activate(Activate) -> () => activate;
-        WorkerExited(WorkerExited) -> () => worker_exited;
-        Stop(Stop) -> () => stop;
+impl Actor for Supervisor {
+    type Msg = SupervisorMsg;
+    type State = SupervisorState;
+    type Arguments = (App, mpsc::UnboundedSender<anyhow::Error>);
+
+    async fn pre_start(
+        &self,
+        myself: ActorRef<SupervisorMsg>,
+        (app, failures): Self::Arguments,
+    ) -> Result<SupervisorState, ActorProcessingErr> {
+        let requests = app
+            .runtime
+            .clone()
+            .start(app.metrics.clone(), myself.get_cell())
+            .await?;
+        Ok(SupervisorState {
+            names: HashMap::from([(requests.get_id(), "runtime actor")]),
+            prepared: Some(app),
+            active: None,
+            requests,
+            failures,
+            workers: Vec::new(),
+            sinks: Vec::new(),
+            stopping: false,
+            restore_required: false,
+        })
+    }
+
+    async fn handle(
+        &self,
+        myself: ActorRef<SupervisorMsg>,
+        message: SupervisorMsg,
+        state: &mut SupervisorState,
+    ) -> Result<(), ActorProcessingErr> {
+        match message {
+            SupervisorMsg::Boot(reply) => {
+                let _ = reply.send(state.boot(myself.get_cell()).await);
+            }
+            SupervisorMsg::Activate(reply) => {
+                let _ = reply.send(state.activate(myself.get_cell()).await);
+            }
+            SupervisorMsg::Stop(primary, reply) => {
+                let _ = reply.send(state.stop(primary).await);
+            }
+        }
+        Ok(())
+    }
+
+    /// A worker that fails or stops on its own stops the daemon, unless it
+    /// is already stopping.
+    async fn handle_supervisor_evt(
+        &self,
+        _: ActorRef<SupervisorMsg>,
+        event: SupervisionEvent,
+        state: &mut SupervisorState,
+    ) -> Result<(), ActorProcessingErr> {
+        let name = |cell: &ActorCell| state.names.get(&cell.get_id()).copied().unwrap_or("worker");
+        let failure = match event {
+            SupervisionEvent::ActorFailed(cell, error) => {
+                actors::error(error).context(format!("{} failed", name(&cell)))
+            }
+            // Shutdown stops every worker.
+            SupervisionEvent::ActorTerminated(..) if state.stopping => return Ok(()),
+            SupervisionEvent::ActorTerminated(cell, ..) => {
+                anyhow::anyhow!("{} exited unexpectedly", name(&cell))
+            }
+            _ => return Ok(()),
+        };
+        if state.stopping {
+            error!("During shutdown: {failure:#}");
+        } else {
+            let _ = state.failures.send(failure);
+        }
+        Ok(())
     }
 }
 
-impl Supervisor {
-    async fn boot(&mut self, Boot(parent): Boot) -> anyhow::Result<()> {
+impl SupervisorState {
+    fn supervise(&mut self, name: &'static str, cell: ActorCell, sink: bool) {
+        self.names.insert(cell.get_id(), name);
+        if sink {
+            self.sinks.push(cell);
+        } else {
+            self.workers.push(cell);
+        }
+    }
+
+    async fn boot(&mut self, supervisor: ActorCell) -> anyhow::Result<()> {
         let App {
             runtime,
             prepared,
@@ -399,26 +420,23 @@ impl Supervisor {
             measurement_done,
         } = self.prepared.take().context("app already booted")?;
         self.active = Some(ActiveApp {
-            runtime,
+            runtime: Arc::clone(&runtime),
             prepared: Some(prepared),
-            metrics,
+            metrics: metrics.clone(),
             measurement_stop,
             measurement_done,
         });
-        let active = self.active.as_mut().expect("app entry saved above");
-        let notify = || NotifyExit {
-            exited: self.exited.clone(),
-            kind: WorkerExited::Sink,
-            parent: parent.clone(),
-        };
         if let Some(exporter) = exporter {
-            notify().spawn(&mut self.sinks, "metrics exporter", exporter.run());
+            // Started with the senders, before the supervisor existed.
+            exporter.get_cell().link(supervisor.clone());
+            self.supervise("metrics exporter", exporter.get_cell(), true);
         }
-        if let Some(writer) = csv_writer {
-            notify().spawn(&mut self.sinks, "CSV diagnostics", writer.run());
+        if let Some((slot, writer)) = csv_writer {
+            let writer = slot.start(writer, supervisor).await?;
+            self.supervise("CSV diagnostics", writer, true);
         }
         let starting = Metric::event("starting", "", None);
-        active.metrics.send(if dry_run {
+        metrics.send(if dry_run {
             starting.tag("dry_run", "true")
         } else {
             starting
@@ -426,46 +444,50 @@ impl Supervisor {
 
         self.restore_required = true;
         for direction in [Direction::Download, Direction::Upload] {
-            if let Some(shaper) = active.runtime.shaper(direction) {
+            if let Some(shaper) = runtime.shaper(direction) {
                 info!(
                     "Requesting minimum {direction:?} shaper rate: {}",
                     shaper.min_kbps
                 );
-                self.requests
-                    .set_rate(SetRate(direction, shaper.min_kbps))
-                    .await
-                    .with_context(|| format!("Initializing {direction:?} shaping"))?;
+                actors::reply(ractor::call!(
+                    self.requests,
+                    RuntimeMsg::SetRate,
+                    direction,
+                    shaper.min_kbps
+                ))?
+                .with_context(|| format!("Initializing {direction:?} shaping"))?;
             }
         }
         info!("Sleeping for 2 seconds to give the shaper a chance to control existing bloat");
         Ok(())
     }
 
-    async fn activate(&mut self, Activate(parent): Activate) -> anyhow::Result<()> {
+    async fn activate(&mut self, supervisor: ActorCell) -> anyhow::Result<()> {
         let active = self.active.as_mut().context("app has not booted")?;
         let prepared = active
             .prepared
             .take()
             .context("workers have already started")?;
-        prepared.start(
-            active.runtime.clone(),
-            self.requests.clone(),
-            active.metrics.clone(),
-            (self.exited.clone(), parent),
-            &mut self.workers,
-        );
-        Ok(())
+        let (runtime, metrics) = (Arc::clone(&active.runtime), active.metrics.clone());
+        actors::reply(ractor::call!(self.requests, RuntimeMsg::BeginSampling))?;
+        let mut started = Vec::new();
+        let result = prepared
+            .start(
+                runtime,
+                self.requests.clone(),
+                metrics,
+                supervisor,
+                &mut started,
+            )
+            .await;
+        for (name, cell) in started {
+            self.supervise(name, cell, false);
+        }
+        result
     }
 
-    async fn worker_exited(&mut self, exit: WorkerExited) -> anyhow::Result<()> {
-        let group = match exit {
-            WorkerExited::Worker => &mut self.workers,
-            WorkerExited::Sink => &mut self.sinks,
-        };
-        unexpected_completion(group.join_next().await)
-    }
-
-    async fn stop(&mut self, Stop(primary): Stop) -> anyhow::Result<()> {
+    async fn stop(&mut self, primary: anyhow::Result<()>) -> anyhow::Result<()> {
+        self.stopping = true;
         let Some(mut active) = self.active.take() else {
             return primary;
         };
@@ -500,14 +522,16 @@ impl Supervisor {
 }
 
 impl PreparedWorkers {
-    fn start(
+    /// Starts every worker linked to `supervisor`, adding each to `started`
+    /// as it does.
+    async fn start(
         self,
         runtime: Arc<Runtime>,
         requests: RuntimeRef,
         metrics: MetricsSender,
-        (exited, parent): (mpsc::UnboundedSender<WorkerExited>, crate::actors::Parent),
-        workers: &mut JoinSet<TaskResult>,
-    ) {
+        supervisor: ActorCell,
+        started: &mut Vec<(&'static str, ActorCell)>,
+    ) -> anyhow::Result<()> {
         let PreparedWorkers {
             engine,
             engine_done,
@@ -517,114 +541,85 @@ impl PreparedWorkers {
             #[cfg(all(feature = "ubus", unix))]
             status,
         } = self;
-        let notify = || NotifyExit {
-            exited: exited.clone(),
-            kind: WorkerExited::Worker,
-            parent: parent.clone(),
-        };
         #[cfg(all(feature = "ubus", unix))]
         if let Some(status) = status {
-            notify().spawn(workers, "ubus status", status.run());
+            started.push(("ubus status", status.start(supervisor.clone()).await?));
         }
-        notify().spawn(
-            workers,
-            "runtime sampler",
-            runtime.clone().sample(requests.clone()),
-        );
-        notify().spawn(workers, "measurement engine", async move {
-            let result = engine.run().await;
-            engine_done.send_replace(true);
-            result
-        });
-        notify().spawn(workers, "control law", law.run(runtime, requests, metrics));
-        notify().spawn(workers, "reflector manager", manager.run(manager_inputs));
+        started.push((
+            "measurement engine",
+            engine.start(engine_done, supervisor.clone()).await?,
+        ));
+        started.push((
+            "control law",
+            law.start(runtime, requests, metrics, supervisor.clone())
+                .await?,
+        ));
+        started.push((
+            "reflector manager",
+            manager.start(manager_inputs, supervisor).await?,
+        ));
+        Ok(())
     }
 }
 
 async fn shutdown(
     runtime: Arc<Runtime>,
     requests: &RuntimeRef,
-    mut workers: JoinSet<TaskResult>,
-    mut sinks: JoinSet<TaskResult>,
+    workers: Vec<ActorCell>,
+    sinks: Vec<ActorCell>,
     metrics: MetricsSender,
     restore_required: bool,
     signal_teardown: bool,
 ) -> anyhow::Result<()> {
     let mut failures = Vec::new();
-    workers.abort_all();
-    while let Some(completed) = workers.join_next().await {
-        if let Err(error) = shutdown_completion(completed, signal_teardown) {
-            error!("Worker shutdown failed: {error:#}");
-            failures.push(format!("{error:#}"));
+    for worker in &workers {
+        worker.stop(None);
+    }
+    for worker in &workers {
+        if worker.wait(Some(WORKER_STOP_TIMEOUT)).await.is_err() {
+            error!("A worker did not stop within {WORKER_STOP_TIMEOUT:?}; killing it");
+            failures.push(format!(
+                "A worker did not stop within {WORKER_STOP_TIMEOUT:?}"
+            ));
+            worker.kill();
         }
     }
 
     if restore_required {
         info!("Restoring shapers to configured base rates");
-        match requests.restore(RestoreShaping).await {
-            Ok(()) => {}
-            Err(error) if error.is::<ChannelClosed>() => {
+        match ractor::call!(requests, RuntimeMsg::RestoreShaping) {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => failures.push(format!("Restoring shapers: {error:#}")),
+            Err(_) => {
                 // The runtime actor may have failed. The law is already stopped.
                 if let Err(error) = runtime.restore_shaper(&metrics).await {
                     failures.push(format!("Restoring shapers: {error:#}"));
                 }
             }
-            Err(error) => failures.push(format!("Restoring shapers: {error:#}")),
         }
     }
     let reason = if signal_teardown { "signal" } else { "error" };
     metrics.send(Metric::event("stopping", reason, None));
-    // The exporter drains once the worker and runtime senders have closed.
     drop(metrics);
     drop(runtime);
+    // The sinks handle what is queued, then stop and flush.
+    for sink in &sinks {
+        let _ = sink.drain();
+    }
     let drained = tokio::time::timeout(SINK_DRAIN_TIMEOUT, async {
-        while let Some(completed) = sinks.join_next().await {
-            if let Err(error) = shutdown_completion(completed, false) {
-                error!("Output shutdown failed: {error:#}");
-                failures.push(format!("{error:#}"));
-            }
+        for sink in &sinks {
+            let _ = sink.wait(None).await;
         }
     })
     .await;
     if drained.is_err() {
-        error!("Output sinks did not drain within {SINK_DRAIN_TIMEOUT:?}; aborting");
+        error!("Output sinks did not drain within {SINK_DRAIN_TIMEOUT:?}; killing them");
         failures.push(format!(
             "Output sinks did not drain within {SINK_DRAIN_TIMEOUT:?}"
         ));
-        sinks.abort_all();
-        while let Some(completed) = sinks.join_next().await {
-            if let Err(error) = shutdown_completion(completed, false) {
-                failures.push(format!("{error:#}"));
-            }
-        }
+        sinks.iter().for_each(ActorCell::kill);
     }
+    requests.stop(None);
     anyhow::ensure!(failures.is_empty(), "{}", failures.join("; "));
     Ok(())
-}
-
-fn unexpected_completion(completed: Option<Result<TaskResult, JoinError>>) -> anyhow::Result<()> {
-    match completed {
-        Some(Ok((name, result))) => {
-            result.with_context(|| format!("{name} failed"))?;
-            anyhow::bail!("{name} exited unexpectedly");
-        }
-        Some(Err(error)) => Err(error).context("Supervised task failed"),
-        None => anyhow::bail!("No supervised tasks remaining"),
-    }
-}
-
-fn shutdown_completion(
-    completed: Result<TaskResult, JoinError>,
-    signal_teardown: bool,
-) -> anyhow::Result<()> {
-    match completed {
-        Ok((_, Err(error)))
-            if signal_teardown && error.chain().any(|cause| cause.is::<ChannelClosed>()) =>
-        {
-            Ok(())
-        }
-        Ok((name, result)) => result.with_context(|| format!("{name} failed")),
-        Err(error) if error.is_cancelled() => Ok(()),
-        Err(error) => Err(error).context("Joining task during shutdown"),
-    }
 }
