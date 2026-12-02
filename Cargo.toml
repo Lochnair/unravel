@@ -23,6 +23,7 @@ inherits = "release"
 
 [dependencies]
 rsactor = { version = "=0.17.0", default-features = false }
+futures = { version = "0.3", default-features = false }
 anyhow = "1.0"
 async-trait = "0.1.92"
 fastrand = "2"

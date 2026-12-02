@@ -6,9 +6,10 @@ use std::sync::Arc;
 
 use super::LawStore;
 use crate::{
+    error::ChannelClosed,
     measurement::plan::AppliedState,
     metrics::MetricsSender,
-    runtime::{Direction, ReportDelay, Runtime, RuntimeRef, SetRate, Shaper, TrafficRates},
+    runtime::{Direction, Runtime, RuntimeRef, SetRate, Shaper, TrafficRates},
     time::ClockStep,
 };
 use tokio::sync::watch;
@@ -61,20 +62,21 @@ impl LawContext {
     }
 
     pub async fn set_rate(&self, direction: Direction, rate_kbps: f64) -> anyhow::Result<()> {
-        self.shaper.set_rate(SetRate(direction, rate_kbps)).await
+        self.shaper
+            .ask(SetRate(direction, rate_kbps))
+            .await
+            .map_err(|_| ChannelClosed)?
     }
 
     /// Shows `delay_ms` above the law's baseline, and the threshold it
     /// reacts to, on the status page. Laws call it whenever they decide.
-    pub async fn report_delay(
+    pub fn report_delay(
         &self,
         direction: Direction,
         delay_ms: f64,
         threshold_ms: Option<f64>,
     ) -> anyhow::Result<()> {
-        self.shaper
-            .report_delay(ReportDelay(direction, delay_ms, threshold_ms))
-            .await
+        self.runtime.report_delay(direction, delay_ms, threshold_ms)
     }
 
     pub fn shaper(&self, direction: Direction) -> Option<&Shaper> {

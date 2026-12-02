@@ -5,7 +5,8 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
-use crate::diagnostics::{self, CsvWriter};
+use crate::actors;
+use crate::diagnostics::{self, CsvWriter, WriterSlot};
 use crate::error::ChannelClosed;
 use crate::law::{self, Law, LawContext, LawStore};
 use crate::measurement::{
@@ -13,13 +14,16 @@ use crate::measurement::{
     model::MeasurementEvent,
     plan::{AppliedState, MeasurementPlan},
 };
-use crate::metrics::{Metric, Metrics, MetricsSender};
+use crate::metrics::{Metric, Metrics, MetricsActor, MetricsSender};
 use crate::platform::{Platform, PlatformOps};
 use crate::reflector_manager::{self, ReflectorInputs, ReflectorManager};
-use crate::runtime::{Direction, RestoreShaping, Runtime, RuntimeRef, SetRate, TrafficRates};
+use crate::runtime::{
+    BeginSampling, Direction, RestoreShaping, Runtime, RuntimeRef, SetRate, TrafficRates,
+};
 use crate::settings::Settings;
 use ::log::{error, info};
 use anyhow::Context;
+use rsactor::{Actor, ActorRef, ActorResult, Message, SpawnOptions};
 use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
@@ -27,7 +31,7 @@ use std::sync::atomic::AtomicU32;
 use std::time::Duration;
 use tokio::{
     sync::{broadcast, mpsc, watch},
-    task::{JoinError, JoinSet},
+    task::{JoinError, JoinHandle, JoinSet},
 };
 
 const SINK_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -86,8 +90,8 @@ impl PreparedLaw {
 pub(crate) struct App {
     runtime: Arc<Runtime>,
     prepared: PreparedWorkers,
-    exporter: Option<Metrics>,
-    csv_writer: Option<CsvWriter>,
+    exporter: Option<JoinHandle<ActorResult<MetricsActor>>>,
+    csv_writer: Option<(WriterSlot, CsvWriter)>,
     metrics: MetricsSender,
     dry_run: bool,
     measurement_stop: watch::Sender<bool>,
@@ -100,7 +104,7 @@ pub(crate) struct ValidatedConfig {
     inventory: Vec<crate::measurement::model::MeasurementTarget>,
     law: Box<dyn Law>,
     cadence: law::Cadence,
-    records: Option<mpsc::Receiver<diagnostics::DiagnosticRecord>>,
+    records: Option<WriterSlot>,
 }
 
 impl ValidatedConfig {
@@ -118,7 +122,7 @@ impl ValidatedConfig {
             .unzip();
         let law = law::build(&settings, diagnostics)?;
         // A law that kept no sender writes no statistics.
-        let records = records.filter(|records| !records.is_closed());
+        let records = records.filter(WriterSlot::has_sender);
         let cadence = law.cadence();
         // Both periods drive timers that panic on a zero or unrepresentable
         // interval, so a law returning one is rejected here.
@@ -170,7 +174,7 @@ impl App {
                 tokio::fs::create_dir_all(&folder)
                     .await
                     .with_context(|| format!("Creating output folder {}", folder.display()))?;
-                Some(CsvWriter::open(&folder, records).await?)
+                Some((records, CsvWriter::open(&folder).await?))
             }
             None => None,
         };
@@ -191,15 +195,9 @@ impl App {
 
         let (metrics, exporter) = if settings.observability.enabled {
             let dropped = Arc::new(AtomicU32::new(0));
-            let (tx, rx) = mpsc::channel(1000);
-            let exporter = Metrics::new(
-                settings.clone(),
-                instance,
-                law.name(),
-                rx,
-                Arc::clone(&dropped),
-            )
-            .await?;
+            let (tx, exporter) = Metrics::new(settings.clone(), instance, law.name())
+                .await?
+                .start(Arc::clone(&dropped));
             (
                 MetricsSender::new(tx, dropped, &settings.observability),
                 Some(exporter),
@@ -271,31 +269,31 @@ impl App {
         let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
         let mut sigterm =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-        let (requests, mut runtime_task) = self.runtime.clone().start(self.metrics.clone()).await?;
+        let (requests, mut runtime_task) = self.runtime.clone().start(self.metrics.clone());
         let (exited, mut exits) = mpsc::unbounded_channel();
-        let (supervisor, task) = SupervisorActor::spawn(
-            Supervisor {
-                prepared: Some(self),
-                active: None,
-                requests,
-                exited,
-                workers: JoinSet::new(),
-                sinks: JoinSet::new(),
-                restore_required: false,
-            },
-            1,
-        )
-        .await?;
-        task.drive(async move {
+        let state = Supervisor {
+            prepared: Some(self),
+            active: None,
+            requests,
+            exited,
+            workers: JoinSet::new(),
+            sinks: JoinSet::new(),
+            restore_required: false,
+        };
+        let (supervisor, task) = rsactor::spawn_with_options::<Supervisor>(
+            state,
+            SpawnOptions::new().mailbox_capacity(1),
+        );
+        let stopped = async {
             let primary = tokio::select! {
                 biased;
                 signal = sigint.recv() => signal.context("SIGINT stream closed").map(|_| ()),
                 signal = sigterm.recv() => signal.context("SIGTERM stream closed").map(|_| ()),
-                stopped = runtime_task.wait() => {
-                    stopped.and_then(|()| Err(anyhow::anyhow!("runtime actor stopped unexpectedly")))
-                }
+                stopped = &mut runtime_task => actors::outcome(stopped)
+                    .context("Runtime actor failed")
+                    .and_then(|()| Err(anyhow::anyhow!("runtime actor stopped unexpectedly"))),
                 outcome = async {
-                    supervisor.boot(Boot).await?;
+                    supervisor.ask(Boot).await.map_err(|_| ChannelClosed)??;
                     let warmup = tokio::time::sleep(Duration::from_secs(2));
                     tokio::pin!(warmup);
                     let mut warming_up = true;
@@ -303,10 +301,11 @@ impl App {
                         tokio::select! {
                             biased;
                             exit = exits.recv() => {
-                                supervisor.worker_exited(exit.ok_or(ChannelClosed)?).await?;
+                                let exit = exit.ok_or(ChannelClosed)?;
+                                supervisor.ask(exit).await.map_err(|_| ChannelClosed)??;
                             }
                             _ = &mut warmup, if warming_up => {
-                                supervisor.activate(Activate).await?;
+                                supervisor.ask(Activate).await.map_err(|_| ChannelClosed)??;
                                 warming_up = false;
                             }
                         }
@@ -314,8 +313,14 @@ impl App {
                 } => outcome,
             };
 
-            supervisor.stop(Stop(primary)).await
-        }).await
+            supervisor
+                .ask(Stop(primary))
+                .await
+                .map_err(|_| ChannelClosed)?
+        }
+        .await;
+        drop(supervisor);
+        actors::outcome(task.await).and(stopped)
     }
 }
 
@@ -372,19 +377,20 @@ struct Supervisor {
     restore_required: bool,
 }
 
-crate::actors::actor! {
-    SupervisorActor, SupervisorRef, SupervisorMessage for Supervisor;
-    tell {}
-    ask {
-        Boot(Boot) -> () => boot;
-        Activate(Activate) -> () => activate;
-        WorkerExited(WorkerExited) -> () => worker_exited;
-        Stop(Stop) -> () => stop;
+impl Actor for Supervisor {
+    type Args = Self;
+    type Error = anyhow::Error;
+    type IdleEvent = ();
+
+    async fn on_start(state: Self, _: &ActorRef<Self>) -> anyhow::Result<Self> {
+        Ok(state)
     }
 }
 
-impl Supervisor {
-    async fn boot(&mut self, _: Boot) -> anyhow::Result<()> {
+impl Message<Boot> for Supervisor {
+    type Reply = anyhow::Result<()>;
+
+    async fn handle(&mut self, _: Boot, _: &ActorRef<Self>) -> Self::Reply {
         let App {
             runtime,
             prepared,
@@ -408,10 +414,15 @@ impl Supervisor {
             kind: WorkerExited::Sink,
         };
         if let Some(exporter) = exporter {
-            notify().spawn(&mut self.sinks, "metrics exporter", exporter.run());
+            notify().spawn(&mut self.sinks, "metrics exporter", async move {
+                actors::outcome(exporter.await)
+            });
         }
-        if let Some(writer) = csv_writer {
-            notify().spawn(&mut self.sinks, "CSV diagnostics", writer.run());
+        if let Some((slot, writer)) = csv_writer {
+            let writer = slot.start(writer);
+            notify().spawn(&mut self.sinks, "CSV diagnostics", async move {
+                actors::outcome(writer.await)
+            });
         }
         let starting = Metric::event("starting", "", None);
         active.metrics.send(if dry_run {
@@ -428,21 +439,30 @@ impl Supervisor {
                     shaper.min_kbps
                 );
                 self.requests
-                    .set_rate(SetRate(direction, shaper.min_kbps))
+                    .ask(SetRate(direction, shaper.min_kbps))
                     .await
+                    .map_err(|_| ChannelClosed)?
                     .with_context(|| format!("Initializing {direction:?} shaping"))?;
             }
         }
         info!("Sleeping for 2 seconds to give the shaper a chance to control existing bloat");
         Ok(())
     }
+}
 
-    async fn activate(&mut self, _: Activate) -> anyhow::Result<()> {
+impl Message<Activate> for Supervisor {
+    type Reply = anyhow::Result<()>;
+
+    async fn handle(&mut self, _: Activate, _: &ActorRef<Self>) -> Self::Reply {
         let active = self.active.as_mut().context("app has not booted")?;
         let prepared = active
             .prepared
             .take()
             .context("workers have already started")?;
+        self.requests
+            .ask(BeginSampling)
+            .await
+            .map_err(|_| ChannelClosed)??;
         prepared.start(
             active.runtime.clone(),
             self.requests.clone(),
@@ -452,16 +472,24 @@ impl Supervisor {
         );
         Ok(())
     }
+}
 
-    async fn worker_exited(&mut self, exit: WorkerExited) -> anyhow::Result<()> {
+impl Message<WorkerExited> for Supervisor {
+    type Reply = anyhow::Result<()>;
+
+    async fn handle(&mut self, exit: WorkerExited, _: &ActorRef<Self>) -> Self::Reply {
         let group = match exit {
             WorkerExited::Worker => &mut self.workers,
             WorkerExited::Sink => &mut self.sinks,
         };
         unexpected_completion(group.join_next().await)
     }
+}
 
-    async fn stop(&mut self, Stop(primary): Stop) -> anyhow::Result<()> {
+impl Message<Stop> for Supervisor {
+    type Reply = anyhow::Result<()>;
+
+    async fn handle(&mut self, Stop(primary): Stop, _: &ActorRef<Self>) -> Self::Reply {
         let Some(mut active) = self.active.take() else {
             return primary;
         };
@@ -521,11 +549,6 @@ impl PreparedWorkers {
         if let Some(status) = status {
             notify().spawn(workers, "ubus status", status.run());
         }
-        notify().spawn(
-            workers,
-            "runtime sampler",
-            runtime.clone().sample(requests.clone()),
-        );
         notify().spawn(workers, "measurement engine", async move {
             let result = engine.run().await;
             engine_done.send_replace(true);
@@ -556,15 +579,22 @@ async fn shutdown(
 
     if restore_required {
         info!("Restoring shapers to configured base rates");
-        match requests.restore(RestoreShaping).await {
-            Ok(()) => {}
-            Err(error) if error.is::<ChannelClosed>() => {
+        // Ahead of any rate changes still queued, which it rejects.
+        match requests
+            .ask_priority(RestoreShaping, actors::PRIORITY_TIMEOUT)
+            .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => failures.push(format!("Restoring shapers: {error:#}")),
+            Err(error @ rsactor::Error::Timeout { .. }) => {
+                failures.push(format!("Restoring shapers: {error}"));
+            }
+            Err(_) => {
                 // The runtime actor may have failed. The law is already stopped.
                 if let Err(error) = runtime.restore_shaper(&metrics).await {
                     failures.push(format!("Restoring shapers: {error:#}"));
                 }
             }
-            Err(error) => failures.push(format!("Restoring shapers: {error:#}")),
         }
     }
     let reason = if signal_teardown { "signal" } else { "error" };

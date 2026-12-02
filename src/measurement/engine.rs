@@ -11,19 +11,22 @@ use super::{
     plan::{AppliedState, AppliedTarget, MeasurementPlan},
     scheduler::ProbeScheduler,
 };
+use rsactor::{Actor, ActorRef, ActorWeak, SpawnOptions};
+
 use crate::{
-    error::ChannelClosed, metrics::Metric, metrics::MetricsSender, settings::NetworkSettings,
-    time::ClockStep,
+    actors, error::ChannelClosed, metrics::Metric, metrics::MetricsSender,
+    settings::NetworkSettings, time::ClockStep,
 };
 use log::{trace, warn};
 use std::{
     collections::{BTreeMap, HashSet},
     future::Future,
     pin::Pin,
-    task::{Context, Poll},
+    sync::Arc,
+    task::{Context, Poll, Wake, Waker},
     time::Instant,
 };
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{Notify, broadcast, watch};
 
 /// The sole task that owns protocol execution and all probe scheduling.
 pub struct MeasurementEngine {
@@ -47,65 +50,95 @@ pub struct MeasurementEngine {
     metrics: MetricsSender,
 }
 
-struct SocketReady;
-struct PlanChanged;
-struct ClockChanged;
-struct CloseSessions;
+enum Input {
+    SocketReady,
+    PlanChanged,
+    ClockStepped,
+}
 
-struct EngineState {
+/// The engine's wakeups, clock steps and plan changes first. A closed watch
+/// wakes it too, and the handler that reads it fails.
+fn inputs(
+    clock_steps: watch::Receiver<Option<ClockStep>>,
+    desired: watch::Receiver<MeasurementPlan>,
+    ready: Arc<Notify>,
+) -> impl futures::Stream<Item = Input> {
+    futures::stream::unfold(
+        (clock_steps, desired, ready),
+        |(mut clock_steps, mut desired, ready)| async move {
+            let input = tokio::select! {
+                biased;
+                _ = clock_steps.changed() => Input::ClockStepped,
+                _ = desired.changed() => Input::PlanChanged,
+                () = ready.notified() => Input::SocketReady,
+            };
+            Some((input, (clock_steps, desired, ready)))
+        },
+    )
+}
+
+/// The engine, polled whenever a socket or timer it registered wakes it.
+struct EngineActor {
     engine: MeasurementEngine,
-    waker: std::task::Waker,
+    waker: Waker,
 }
 
-struct SocketWake(std::sync::Arc<tokio::sync::Notify>);
+/// Turns socket and timer wakeups into `SocketReady` inputs.
+struct SocketWake(Arc<Notify>);
 
-impl std::task::Wake for SocketWake {
-    fn wake(self: std::sync::Arc<Self>) {
+impl Wake for SocketWake {
+    fn wake(self: Arc<Self>) {
         self.0.notify_one();
     }
 
-    fn wake_by_ref(self: &std::sync::Arc<Self>) {
+    fn wake_by_ref(self: &Arc<Self>) {
         self.0.notify_one();
     }
 }
 
-crate::actors::actor! {
-    EngineActor, EngineRef, EngineMessage for EngineState;
-    tell {}
-    ask {
-        SocketReady(SocketReady) -> () => poll;
-        PlanChanged(PlanChanged) -> () => accept_plan;
-        ClockChanged(ClockChanged) -> () => sync_clock;
-        CloseSessions(CloseSessions) -> () => close_sessions;
-    }
-}
+impl Actor for EngineActor {
+    type Args = Self;
+    type Error = anyhow::Error;
+    type IdleEvent = Input;
 
-impl EngineState {
-    async fn poll(&mut self, _: SocketReady) -> anyhow::Result<()> {
-        let mut cx = Context::from_waker(&self.waker);
-        match self.engine.poll_progress(&mut cx) {
-            Poll::Ready(result) => result,
-            Poll::Pending => Ok(()),
+    async fn on_start(state: Self, _: &ActorRef<Self>) -> anyhow::Result<Self> {
+        Ok(state)
+    }
+
+    async fn on_idle(&mut self, input: Input, _: &ActorWeak<Self>) -> anyhow::Result<()> {
+        match input {
+            Input::SocketReady => {
+                let mut cx = Context::from_waker(&self.waker);
+                match self.engine.poll_progress(&mut cx) {
+                    Poll::Ready(result) => result,
+                    Poll::Pending => Ok(()),
+                }
+            }
+            Input::PlanChanged => {
+                self.engine.sync_clock()?;
+                if !self
+                    .engine
+                    .desired
+                    .has_changed()
+                    .map_err(|_| ChannelClosed)?
+                {
+                    return Ok(());
+                }
+                let plan = self.engine.desired.borrow_and_update().clone();
+                let revision = plan.revision;
+                if let Err(error) = self.engine.apply(plan) {
+                    warn!("Rejected measurement plan {revision}: {error:#}");
+                    self.engine.rejected_revision = Some(revision);
+                    self.engine.publish_status();
+                }
+                Ok(())
+            }
+            Input::ClockStepped => self.engine.sync_clock(),
         }
     }
 
-    async fn accept_plan(&mut self, _: PlanChanged) -> anyhow::Result<()> {
-        self.engine.sync_clock()?;
-        let plan = self.engine.desired.borrow_and_update().clone();
-        let revision = plan.revision;
-        if let Err(error) = self.engine.apply(plan) {
-            warn!("Rejected measurement plan {revision}: {error:#}");
-            self.engine.rejected_revision = Some(revision);
-            self.engine.publish_status();
-        }
-        Ok(())
-    }
-
-    async fn sync_clock(&mut self, _: ClockChanged) -> anyhow::Result<()> {
-        self.engine.sync_clock()
-    }
-
-    async fn close_sessions(&mut self, _: CloseSessions) -> anyhow::Result<()> {
+    /// Runs however the engine stops, so its sessions always shut down.
+    async fn on_stop(&mut self, _: &ActorWeak<Self>, _: bool) -> anyhow::Result<()> {
         self.engine.shutdown().await;
         Ok(())
     }
@@ -416,43 +449,32 @@ impl MeasurementEngine {
         }
     }
 
+    /// Measures until `stop` is set, then shuts its sessions down.
     pub async fn run(self) -> anyhow::Result<()> {
-        let mut desired = self.desired.clone();
         let mut stop = self.stop.clone();
-        let mut clock_steps = self.clock_steps.clone();
-        let ready = std::sync::Arc::new(tokio::sync::Notify::new());
-        let waker = std::task::Waker::from(std::sync::Arc::new(SocketWake(ready.clone())));
+        let ready = Arc::new(Notify::new());
+        // The first poll registers the sockets' and timers' wakers.
         ready.notify_one();
-        let (engine, task) = EngineActor::spawn(
-            EngineState {
-                engine: self,
-                waker,
-            },
-            1,
-        )
-        .await?;
-        task.drive(async move {
-            let result: anyhow::Result<()> = async {
-                while !*stop.borrow() {
-                    tokio::select! {
-                        biased;
-                        changed = clock_steps.changed() => {
-                            changed.map_err(|_| ChannelClosed)?;
-                            engine.sync_clock(ClockChanged).await?;
-                        }
-                        changed = desired.changed() => {
-                            changed.map_err(|_| ChannelClosed)?;
-                            engine.accept_plan(PlanChanged).await?;
-                        }
-                        changed = stop.changed() => { changed.map_err(|_| ChannelClosed)?; }
-                        _ = ready.notified() => engine.poll(SocketReady).await?,
-                    }
-                }
-                Ok(())
-            }
-            .await;
-            let closed = engine.close_sessions(CloseSessions).await;
-            result.and(closed)
+        let inputs = inputs(
+            self.clock_steps.clone(),
+            self.desired.clone(),
+            Arc::clone(&ready),
+        );
+        let actor = EngineActor {
+            engine: self,
+            waker: Waker::from(Arc::new(SocketWake(ready))),
+        };
+        // The engine takes no mail; its inputs all arrive through `on_idle`.
+        let (engine, task) = rsactor::spawn_with_options::<EngineActor>(
+            actor,
+            SpawnOptions::new().mailbox_capacity(1).with_idle(),
+        );
+        actors::subscribe(&engine, inputs)?;
+        actors::run_until(engine, task, async move {
+            stop.wait_for(|stop| *stop)
+                .await
+                .map_err(|_| ChannelClosed)?;
+            Ok(())
         })
         .await
     }
