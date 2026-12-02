@@ -8,9 +8,10 @@ use std::{
 };
 
 use log::{error, warn};
-use tokio::{sync::watch, time};
+use tokio::{sync::watch, task::JoinHandle, time};
 
 use crate::{
+    actors::{self, Actor, ActorRef, Lane, Message},
     metrics::{Metric, MetricsSender},
     platform::{InterfaceStats, Platform, PlatformOps},
     settings::Settings,
@@ -182,12 +183,12 @@ impl Runtime {
         })
     }
 
-    pub(crate) async fn start(
+    pub(crate) fn start(
         self: Arc<Self>,
         metrics: MetricsSender,
-    ) -> anyhow::Result<(RuntimeRef, crate::actors::ActorTask)> {
-        RuntimeActor::spawn(
-            RuntimeState {
+    ) -> (RuntimeRef, JoinHandle<anyhow::Result<()>>) {
+        actors::spawn(
+            RuntimeActor {
                 runtime: self,
                 metrics,
                 clock: ClockTracker::default(),
@@ -197,11 +198,10 @@ impl Runtime {
             },
             4,
         )
-        .await
     }
 
     pub(super) async fn sample(self: Arc<Self>, runtime: RuntimeRef) -> anyhow::Result<()> {
-        runtime.begin_sampling(BeginSampling).await?;
+        runtime.ask(BeginSampling).await??;
         let mut clock = time::interval(CLOCK_SAMPLE_INTERVAL);
         clock.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
         let mut traffic = time::interval_at(
@@ -211,9 +211,8 @@ impl Runtime {
         traffic.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
-                biased;
-                _ = clock.tick() => runtime.clock_tick(ClockTick).await?,
-                _ = traffic.tick() => runtime.traffic_tick(TrafficTick).await?,
+                _ = clock.tick() => runtime.tell(ClockTick).await?,
+                _ = traffic.tick() => runtime.tell(TrafficTick).await?,
             }
         }
     }
@@ -324,7 +323,7 @@ impl Runtime {
 
     /// Publishes the law's delay signal for `direction`. Only status readers
     /// see it; it changes nothing about shaping.
-    fn report_delay(
+    pub(crate) fn report_delay(
         &self,
         direction: Direction,
         delay_ms: f64,
@@ -393,14 +392,10 @@ impl Runtime {
     }
 }
 
-pub(crate) struct SetRate(pub Direction, pub f64);
-pub(crate) struct ReportDelay(pub Direction, pub f64, pub Option<f64>);
-pub(crate) struct RestoreShaping;
-pub(crate) struct BeginSampling;
-pub(crate) struct ClockTick;
-pub(crate) struct TrafficTick;
+pub(crate) type RuntimeRef = ActorRef<RuntimeActor>;
 
-struct RuntimeState {
+/// Owns the shapers' rates and the traffic and clock samplers.
+pub(crate) struct RuntimeActor {
     runtime: Arc<Runtime>,
     metrics: MetricsSender,
     clock: ClockTracker,
@@ -409,22 +404,18 @@ struct RuntimeState {
     restoring: bool,
 }
 
-crate::actors::actor! {
-    pub(crate) RuntimeActor, RuntimeRef, RuntimeMessage for RuntimeState;
-    tell {
-        Clock(ClockTick) => clock_tick;
-        Traffic(TrafficTick) => traffic_tick;
-    }
-    ask {
-        Begin(BeginSampling) -> () => begin_sampling;
-        Set(SetRate) -> () => set_rate;
-        Delay(ReportDelay) -> () => report_delay;
-        Restore(RestoreShaping) -> () => restore;
-    }
-}
+impl Actor for RuntimeActor {}
 
-impl RuntimeState {
-    async fn begin_sampling(&mut self, _: BeginSampling) -> anyhow::Result<()> {
+pub(crate) struct BeginSampling;
+pub(crate) struct ClockTick;
+pub(crate) struct TrafficTick;
+pub(crate) struct SetRate(pub Direction, pub f64);
+pub(crate) struct RestoreShaping;
+
+impl Message<BeginSampling> for RuntimeActor {
+    type Reply = anyhow::Result<()>;
+
+    async fn handle(&mut self, _: BeginSampling) -> Self::Reply {
         self.clock.sample();
         self.previous = self
             .runtime
@@ -435,54 +426,51 @@ impl RuntimeState {
             .map(|stats| (Instant::now(), stats));
         Ok(())
     }
+}
 
-    async fn clock_tick(&mut self, _: ClockTick) {
+impl Message<ClockTick> for RuntimeActor {
+    type Reply = ();
+    // Every reader of the clock watch depends on a prompt sample.
+    const LANE: Lane = Lane::Priority;
+
+    async fn handle(&mut self, _: ClockTick) {
         if let Some(step) = self.clock.sample() {
             warn!("Local clock stepped by {:.3} seconds", step.delta_secs);
             self.runtime.clock_steps_tx.send_replace(Some(step));
         }
     }
+}
 
-    async fn traffic_tick(&mut self, _: TrafficTick) {
+impl Message<TrafficTick> for RuntimeActor {
+    type Reply = ();
+
+    async fn handle(&mut self, _: TrafficTick) {
         if !self.restoring {
             self.runtime
                 .sample_traffic(&mut self.previous, &mut self.generation, &self.metrics)
                 .await;
         }
     }
+}
 
-    async fn set_rate(&mut self, SetRate(direction, rate): SetRate) -> anyhow::Result<()> {
+impl Message<SetRate> for RuntimeActor {
+    type Reply = anyhow::Result<()>;
+
+    async fn handle(&mut self, SetRate(direction, rate): SetRate) -> Self::Reply {
         anyhow::ensure!(!self.restoring, "shaper is shutting down");
         self.runtime.set_rate(direction, rate, &self.metrics).await
     }
+}
 
-    async fn report_delay(
-        &mut self,
-        ReportDelay(direction, delay, threshold): ReportDelay,
-    ) -> anyhow::Result<()> {
-        self.runtime.report_delay(direction, delay, threshold)
-    }
+impl Message<RestoreShaping> for RuntimeActor {
+    type Reply = anyhow::Result<()>;
+    // Shutdown must not wait behind queued rate changes, which it rejects.
+    const LANE: Lane = Lane::Priority;
 
-    async fn restore(&mut self, _: RestoreShaping) -> anyhow::Result<()> {
+    async fn handle(&mut self, _: RestoreShaping) -> Self::Reply {
         self.restoring = true;
         let result = self.runtime.restore_shaper(&self.metrics).await;
         self.metrics = MetricsSender::disabled();
         result
-    }
-}
-
-#[cfg(test)]
-impl Runtime {
-    pub(crate) fn without_shapers() -> Arc<Self> {
-        Arc::new(Self {
-            platform: Arc::new(Platform::default()),
-            traffic_interface: String::new(),
-            sample_interval: Duration::from_secs(1),
-            traffic_tx: watch::channel(None).0,
-            clock_steps_tx: watch::channel(None).0,
-            download: None,
-            upload: None,
-            dry_run: true,
-        })
     }
 }

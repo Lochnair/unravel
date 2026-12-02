@@ -9,7 +9,9 @@ use std::{
 };
 
 use anyhow::Context;
-use tokio::{fs::File, io::AsyncWriteExt, sync::mpsc};
+use tokio::{fs::File, io::AsyncWriteExt};
+
+use crate::actors::{self, Actor, ActorRef, Mailbox, Message};
 
 use crate::time::{ClockSample, Realtime};
 
@@ -42,27 +44,27 @@ pub(crate) struct DiagnosticRecord {
 }
 
 pub(crate) struct DiagnosticsSender {
-    tx: mpsc::Sender<DiagnosticRecord>,
+    tx: ActorRef<CsvWriter>,
     last_history: Instant,
 }
 
 impl DiagnosticsSender {
     pub fn publish(&mut self, now: Instant, record: impl FnOnce(bool) -> DiagnosticRecord) {
-        let Ok(permit) = self.tx.try_reserve() else {
+        let Some(slot) = self.tx.try_reserve() else {
             return;
         };
         let history_due = now.duration_since(self.last_history) >= HISTORY_INTERVAL;
-        permit.send(record(history_due));
+        slot.tell(record(history_due));
         if history_due {
             self.last_history = now;
         }
     }
 }
 
-/// The sender and the queue a [`CsvWriter`] drains. Creating them touches no
+/// The sender and the mailbox of a [`CsvWriter`]. Creating them touches no
 /// files, so the consumer can be built before the outputs are opened.
-pub(crate) fn channel() -> (DiagnosticsSender, mpsc::Receiver<DiagnosticRecord>) {
-    let (tx, rx) = mpsc::channel(QUEUE_CAPACITY);
+pub(crate) fn channel() -> (DiagnosticsSender, Mailbox<CsvWriter>) {
+    let (tx, rx) = actors::mailbox(QUEUE_CAPACITY);
     (
         DiagnosticsSender {
             tx,
@@ -72,56 +74,44 @@ pub(crate) fn channel() -> (DiagnosticsSender, mpsc::Receiver<DiagnosticRecord>)
     )
 }
 
+/// Writes records until every [`DiagnosticsSender`] is gone.
 pub(crate) struct CsvWriter {
-    state: CsvState,
-    rx: mpsc::Receiver<DiagnosticRecord>,
-}
-
-struct CsvState {
     history: File,
     stats: File,
     last_stats_warning: Option<Instant>,
 }
 
-struct FlushCsv;
-
-crate::actors::actor! {
-    CsvActor, CsvRef, CsvMessage for CsvState;
-    tell { Record(DiagnosticRecord) => record; }
-    ask { Flush(FlushCsv) -> () => flush; }
-}
-
 impl CsvWriter {
     /// Creates both CSV files in the instance folder, replacing those of the
     /// previous run.
-    pub async fn open(folder: &Path, rx: mpsc::Receiver<DiagnosticRecord>) -> anyhow::Result<Self> {
+    pub async fn open(folder: &Path) -> anyhow::Result<Self> {
         let history = create(&folder.join(HISTORY_FILE), HISTORY_HEADER).await?;
         let stats = create(&folder.join(STATS_FILE), STATS_HEADER).await?;
         Ok(Self {
-            state: CsvState {
-                history,
-                stats,
-                last_stats_warning: None,
-            },
-            rx,
+            history,
+            stats,
+            last_stats_warning: None,
         })
-    }
-
-    pub async fn run(self) -> anyhow::Result<()> {
-        let Self { state, mut rx } = self;
-        let (csv, task) = CsvActor::spawn(state, 1).await?;
-        task.drive(async move {
-            while let Some(record) = rx.recv().await {
-                csv.record(record).await?;
-            }
-            csv.flush(FlushCsv).await
-        })
-        .await
     }
 }
 
-impl CsvState {
-    async fn record(&mut self, record: DiagnosticRecord) {
+impl Actor for CsvWriter {
+    async fn stopped(&mut self) -> anyhow::Result<()> {
+        if let Err(error) = self.stats.flush().await {
+            log::warn!("Failed to flush CSV statistics: {error}");
+        }
+        if let Err(error) = self.history.flush().await {
+            log::warn!("Failed to flush CSV speed history: {error}");
+        }
+        Ok(())
+    }
+}
+
+impl Message<DiagnosticRecord> for CsvWriter {
+    type Reply = ();
+
+    async fn handle(&mut self, record: DiagnosticRecord) {
+        // A successful write must not reset the throttle for intermittent failures.
         if let Err(error) = self
             .stats
             .write_all(format_statistics(&record).as_bytes())
@@ -141,16 +131,6 @@ impl CsvState {
         {
             log::warn!("Failed to write CSV speed history: {error}");
         }
-    }
-
-    async fn flush(&mut self, _: FlushCsv) -> anyhow::Result<()> {
-        if let Err(error) = self.stats.flush().await {
-            log::warn!("Failed to flush CSV statistics: {error}");
-        }
-        if let Err(error) = self.history.flush().await {
-            log::warn!("Failed to flush CSV speed history: {error}");
-        }
-        Ok(())
     }
 }
 
