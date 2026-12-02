@@ -61,3 +61,9 @@ ubus = ["dep:tokio-ubus"]
 
 [workspace]
 resolver = "3"
+exclude = ["patches"]
+
+# AtomicU64 for targets without 64-bit atomics, such as 32-bit MIPS. See
+# patches/README.md.
+[patch.crates-io]
+rsactor = { path = "patches/rsactor" }
