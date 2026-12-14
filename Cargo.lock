@@ -247,7 +247,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1d8cd32b05efcf267d7372e08a1f09a4e81034b0aac90794850b84a82d53dddb"
 dependencies = [
  "async-trait",
- "nix",
+ "nix 0.31.3",
  "socket2",
  "thiserror",
  "tokio",
@@ -265,12 +265,12 @@ dependencies = [
 
 [[package]]
 name = "irtt-client"
-version = "0.8.0"
+version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0b65e8db13c4aaeb43703ffa3625cbc3abda2346b85467ca4c216be902bddde1"
+checksum = "10031aac99c1bb73f1b782c1f88cd5d8bf1c1ccd565a0a16a4557dfea491139e"
 dependencies = [
  "irtt-proto",
- "nix",
+ "nix 0.32.0",
  "socket2",
  "thiserror",
  "tokio",
@@ -438,6 +438,19 @@ name = "nix"
 version = "0.31.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf20d2fde8ff38632c426f1165ed7436270b44f199fc55284c38276f9db47c3d"
+dependencies = [
+ "bitflags",
+ "cfg-if",
+ "cfg_aliases",
+ "libc",
+ "memoffset",
+]
+
+[[package]]
+name = "nix"
+version = "0.32.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77730ed34f01f4990cb2ea67fec715ecebc6fab9a6396cf83c5529b13f581bdc"
 dependencies = [
  "bitflags",
  "cfg-if",
@@ -705,9 +718,9 @@ checksum = "5b3dc8af474f516a851ff4bd12db780f948b9250ad37211e4eec0bccea54e01b"
 
 [[package]]
 name = "socket2"
-version = "0.6.5"
+version = "0.6.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
+checksum = "6c82ecb6d3ec0fdcb95f7888314ae961077031c05fb6977ed0f27dab5433f17b"
 dependencies = [
  "libc",
  "windows-sys",
