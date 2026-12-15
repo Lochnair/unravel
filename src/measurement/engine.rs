@@ -104,7 +104,8 @@ impl MeasurementEngine {
             .filter(|a| !matches!(a.target, MeasurementTarget::Irtt { .. }))
             .cloned()
             .collect::<Vec<_>>();
-        for target in self.scheduler.reconcile(&icmp, Instant::now()) {
+        let now = Instant::now();
+        for target in self.scheduler.reconcile(&icmp, now) {
             self.icmp.discard(&target);
         }
         let targets = icmp.into_iter().map(|a| a.target).collect();
@@ -122,7 +123,7 @@ impl MeasurementEngine {
                     ready: match &assignment.target {
                         #[cfg(feature = "irtt")]
                         target @ MeasurementTarget::Irtt { .. } => {
-                            self.irtt.assign(assignment)
+                            self.irtt.assign(assignment, now)
                                 && state
                                     .targets
                                     .iter()
@@ -256,9 +257,11 @@ impl MeasurementEngine {
     }
 
     async fn shutdown(&mut self) {
+        #[cfg(feature = "irtt")]
+        self.irtt.retire_all();
         self.applied.send_modify(|state| state.targets.clear());
         #[cfg(feature = "irtt")]
-        self.irtt.shutdown().await;
+        self.irtt.join().await;
     }
 }
 

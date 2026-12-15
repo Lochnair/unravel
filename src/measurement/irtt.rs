@@ -5,12 +5,12 @@
 use super::{
     engine::arm_timer,
     model::{
-        MeasurementEvent, MeasurementOutcome, MeasurementTarget, OneWayLatency, OneWayStatus,
-        SignedDuration,
+        MeasurementEvent, MeasurementOutcome, MeasurementRole, MeasurementTarget, OneWayLatency,
+        OneWayStatus, SignedDuration,
     },
     plan::{AppliedState, MeasurementAssignment, MeasurementPlan},
     publisher::MeasurementPublisher,
-    scheduler::ProbeCalendar,
+    scheduler::{ProbeCalendar, ProbeSchedule},
 };
 use crate::{
     error::ChannelClosed, metrics::MetricsSender, settings::NetworkSettings, time::ClockStep,
@@ -57,14 +57,24 @@ pub(super) struct SessionContext {
     pub metrics: MetricsSender,
 }
 
+/// The part of an assignment that can change while its task runs.
+#[derive(Clone, Copy, PartialEq)]
+struct SessionAssignment {
+    role: MeasurementRole,
+    schedule: ProbeSchedule,
+    /// When the engine applied `schedule`. The task may only see it later.
+    scheduled_at: Instant,
+}
+
 /// Runs each IRTT target in a task of its own, so activity on one session
 /// doesn't wake the others or the engine.
 pub(super) struct IrttDriver {
     context: SessionContext,
     interval: Duration,
     tasks: JoinSet<()>,
-    /// Dropping a target's sender retires its task.
-    running: BTreeMap<MeasurementTarget, watch::Sender<MeasurementAssignment>>,
+    /// `None` retires a task. Tasks keep this locked while they send or publish,
+    /// so a retired one does neither once the engine has stored `None`.
+    running: BTreeMap<MeasurementTarget, watch::Sender<Option<SessionAssignment>>>,
 }
 
 impl IrttDriver {
@@ -82,31 +92,52 @@ impl IrttDriver {
         // Sessions negotiate the interval, so a new one needs new sessions.
         if self.interval != plan.active_interval {
             self.interval = plan.active_interval;
-            self.running.clear();
+            self.retire_all();
         }
-        self.running
-            .retain(|target, _| plan.assignments.iter().any(|a| &a.target == target));
+        self.retire_unless(|target| plan.assignments.iter().any(|a| &a.target == target));
+    }
+
+    pub fn retire_all(&mut self) {
+        self.retire_unless(|_| false);
+    }
+
+    fn retire_unless(&mut self, keep: impl Fn(&MeasurementTarget) -> bool) {
+        self.running.retain(|target, current| {
+            let keep = keep(target);
+            if !keep {
+                current.send_replace(None);
+            }
+            keep
+        });
     }
 
     /// Hands the assignment to the target's task, starting one if needed.
     /// Returns whether it was already running.
-    pub fn assign(&mut self, assignment: &MeasurementAssignment) -> bool {
+    pub fn assign(&mut self, assignment: &MeasurementAssignment, now: Instant) -> bool {
+        let mut next = SessionAssignment {
+            role: assignment.role,
+            schedule: assignment.schedule,
+            scheduled_at: now,
+        };
         if let Some(running) = self.running.get(&assignment.target) {
             running.send_if_modified(|current| {
-                let changed = current != assignment;
-                current.clone_from(assignment);
-                changed
+                if let Some(current) = current
+                    && current.schedule == next.schedule
+                {
+                    next.scheduled_at = current.scheduled_at;
+                }
+                current.replace(next) != Some(next)
             });
             return true;
         }
-        let (sender, receiver) = watch::channel(assignment.clone());
+        let (sender, receiver) = watch::channel(Some(next));
         self.running.insert(assignment.target.clone(), sender);
         let context = self.context.clone();
         let task = SessionTask {
             target: assignment.target.clone(),
             interval: self.interval,
             assignment: receiver,
-            calendar: ProbeCalendar::new(context.epoch, assignment.schedule, Instant::now()),
+            calendar: ProbeCalendar::new(context.epoch, assignment.schedule, now),
             publisher: MeasurementPublisher::new(
                 context.measurements.clone(),
                 context.metrics.clone(),
@@ -125,8 +156,8 @@ impl IrttDriver {
         Ok(())
     }
 
-    pub async fn shutdown(&mut self) {
-        self.running.clear();
+    /// Waits for the retired tasks to close their sessions.
+    pub async fn join(&mut self) {
         while let Some(result) = self.tasks.join_next().await {
             if let Err(error) = result {
                 warn!("IRTT task failed: {error}");
@@ -139,7 +170,7 @@ struct SessionTask {
     context: SessionContext,
     target: MeasurementTarget,
     interval: Duration,
-    assignment: watch::Receiver<MeasurementAssignment>,
+    assignment: watch::Receiver<Option<SessionAssignment>>,
     calendar: ProbeCalendar,
     publisher: MeasurementPublisher,
 }
@@ -212,7 +243,7 @@ impl SessionTask {
     /// holding the state's lock, so checking under it is enough.
     fn set_ready(&self, ready: bool) {
         self.context.applied.send_if_modified(|state| {
-            if self.assignment.has_changed().is_err() {
+            if self.assignment.borrow().is_none() {
                 return false;
             }
             let Some(applied) = state
@@ -286,8 +317,17 @@ impl SessionTask {
                 failure = Some(anyhow::anyhow!("session stopped replying to probes"));
             }
         }
-        let schedule = self.assignment.borrow().schedule;
-        if self.calendar.reschedule(schedule, now) | self.calendar.advance(now) {
+        let assignment = self.assignment.borrow();
+        let Some(SessionAssignment {
+            schedule,
+            scheduled_at,
+            ..
+        }) = *assignment
+        else {
+            // `measure` wakes for this too and ends the session.
+            return Poll::Pending;
+        };
+        if self.calendar.reschedule(schedule, scheduled_at) | self.calendar.advance(now) {
             client.discard_prepared_probe();
         }
         if failure.is_none() && self.calendar.is_pending() {
@@ -308,14 +348,18 @@ impl SessionTask {
                 }
             }
         }
+        // `set_ready` locks the applied state, which the engine locks first.
+        drop(assignment);
         // Consumers must see a failed session before its last measurements.
         if failure.is_some() {
             self.set_ready(false);
         }
         self.sync_clock(client);
-        let role = self.assignment.borrow().role;
-        for completion in completions {
-            self.publisher.publish(completion, role);
+        // Stays locked for the whole block.
+        if let Some(SessionAssignment { role, .. }) = *self.assignment.borrow() {
+            for completion in completions {
+                self.publisher.publish(completion, role);
+            }
         }
         if let Some(error) = failure {
             return Poll::Ready(error);
