@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 #[cfg(feature = "irtt")]
-use super::irtt::IrttDriver;
+use super::irtt::{IrttDriver, SessionContext};
 use super::{
     icmp::IcmpDriver,
     model::{MeasurementEvent, MeasurementTarget},
@@ -16,15 +16,18 @@ use crate::{
 };
 use log::{trace, warn};
 use std::{
-    collections::HashSet,
     future::{Future, poll_fn},
     pin::Pin,
     task::{Context, Poll},
     time::Instant,
 };
-use tokio::sync::{broadcast, watch};
+use tokio::{
+    sync::{broadcast, watch},
+    time::Sleep,
+};
 
-/// The sole task that owns protocol execution and all probe scheduling.
+/// Applies measurement plans and runs the ICMP probes. IRTT sessions run in
+/// tasks of their own, which publish their readiness and results directly.
 pub struct MeasurementEngine {
     scheduler: ProbeScheduler,
     icmp: IcmpDriver,
@@ -38,8 +41,7 @@ pub struct MeasurementEngine {
     /// Scratch for each pass's due and withdrawn targets, kept for capacity.
     due: Vec<MeasurementTarget>,
     withdrawn: Vec<MeasurementTarget>,
-    timer: Pin<Box<tokio::time::Sleep>>,
-    rejected_revision: Option<u64>,
+    timer: Pin<Box<Sleep>>,
     clock_steps: watch::Receiver<Option<ClockStep>>,
 }
 
@@ -55,11 +57,19 @@ impl MeasurementEngine {
     ) -> anyhow::Result<Self> {
         let initial = desired.borrow().clone();
         initial.validate()?;
+        let epoch = Instant::now();
         let mut engine = Self {
-            scheduler: ProbeScheduler::new(Instant::now()),
+            scheduler: ProbeScheduler::new(epoch),
             icmp: IcmpDriver::new(settings)?,
             #[cfg(feature = "irtt")]
-            irtt: IrttDriver::new(settings),
+            irtt: IrttDriver::new(SessionContext {
+                settings: settings.clone(),
+                epoch,
+                applied: applied.clone(),
+                clock_steps: clock_steps.clone(),
+                measurements: measurements.clone(),
+                metrics: metrics.clone(),
+            }),
             plan: MeasurementPlan {
                 revision: 0,
                 active_interval: initial.active_interval,
@@ -72,7 +82,6 @@ impl MeasurementEngine {
             due: Vec::new(),
             withdrawn: Vec::new(),
             timer: Box::pin(tokio::time::sleep(std::time::Duration::ZERO)),
-            rejected_revision: None,
             clock_steps,
         };
         engine.apply(initial)?;
@@ -89,136 +98,86 @@ impl MeasurementEngine {
             plan.revision != self.plan.revision || plan == self.plan,
             "measurement plan changed without a new revision"
         );
-        for target in self.scheduler.reconcile(&plan.assignments, Instant::now()) {
-            self.discard(&target);
+        let icmp = plan
+            .assignments
+            .iter()
+            .filter(|a| !matches!(a.target, MeasurementTarget::Irtt { .. }))
+            .cloned()
+            .collect::<Vec<_>>();
+        for target in self.scheduler.reconcile(&icmp, Instant::now()) {
+            self.icmp.discard(&target);
         }
-        let targets = plan.assignments.iter().map(|a| a.target.clone()).collect();
+        let targets = icmp.into_iter().map(|a| a.target).collect();
         self.icmp.retain(&targets);
         self.publisher.integrity.retain(&targets);
-        #[cfg(feature = "irtt")]
-        self.irtt.reconcile(
-            &plan
+        // IRTT tasks set their own readiness in this state. Retire and start
+        // them under its lock, so that each task sees its own assignment.
+        self.applied.send_modify(|state| {
+            #[cfg(feature = "irtt")]
+            self.irtt.retain(&plan);
+            state.targets = plan
                 .assignments
                 .iter()
-                .filter(|a| matches!(a.target, MeasurementTarget::Irtt { .. }))
-                .map(|a| a.target.clone())
-                .collect::<Vec<_>>(),
-            plan.active_interval,
-        );
+                .map(|assignment| AppliedTarget {
+                    ready: match &assignment.target {
+                        #[cfg(feature = "irtt")]
+                        target @ MeasurementTarget::Irtt { .. } => {
+                            self.irtt.assign(assignment)
+                                && state
+                                    .targets
+                                    .iter()
+                                    .any(|t| t.ready && &t.assignment.target == target)
+                        }
+                        target => self.icmp.is_ready(target),
+                    },
+                    assignment: assignment.clone(),
+                })
+                .collect();
+            state.revision = plan.revision;
+            state.rejected_revision = None;
+        });
         self.plan = plan;
-        self.rejected_revision = None;
-        self.publish_status();
         Ok(())
     }
 
-    fn discard(&mut self, target: &MeasurementTarget) {
-        self.icmp.discard(target);
-        #[cfg(feature = "irtt")]
-        self.irtt.discard(target);
-    }
-
-    fn is_ready(&self, target: &MeasurementTarget) -> bool {
-        match target {
-            MeasurementTarget::IcmpEcho { .. } | MeasurementTarget::IcmpTimestamps { .. } => {
-                self.icmp.is_ready(target)
+    fn publish_icmp_readiness(&self) {
+        self.applied.send_if_modified(|state| {
+            let mut changed = false;
+            for applied in &mut state.targets {
+                if !matches!(applied.assignment.target, MeasurementTarget::Irtt { .. }) {
+                    let ready = self.icmp.is_ready(&applied.assignment.target);
+                    changed |= applied.ready != ready;
+                    applied.ready = ready;
+                }
             }
-            #[cfg(feature = "irtt")]
-            MeasurementTarget::Irtt { .. } => self.irtt.is_ready(target),
-            #[cfg(not(feature = "irtt"))]
-            MeasurementTarget::Irtt { .. } => false,
-        }
-    }
-
-    /// Whether the published state already says what a new one would.
-    fn status_published(&self) -> bool {
-        let current = self.applied.borrow();
-        current.revision == self.plan.revision
-            && current.rejected_revision == self.rejected_revision
-            && current.targets.len() == self.plan.assignments.len()
-            && current
-                .targets
-                .iter()
-                .zip(&self.plan.assignments)
-                .all(|(published, assignment)| {
-                    published.assignment == *assignment
-                        && published.ready == self.is_ready(&assignment.target)
-                })
-    }
-
-    fn publish_status(&self) {
-        // Runs on every engine wakeup; build a new state only when it differs.
-        if self.status_published() {
-            return;
-        }
-        let targets = self
-            .plan
-            .assignments
-            .iter()
-            .map(|assignment| AppliedTarget {
-                assignment: assignment.clone(),
-                ready: self.is_ready(&assignment.target),
-            })
-            .collect();
-        let state = AppliedState {
-            revision: self.plan.revision,
-            targets,
-            rejected_revision: self.rejected_revision,
-        };
-        self.applied.send_if_modified(|current| {
-            if *current == state {
-                false
-            } else {
-                *current = state;
-                true
-            }
+            changed
         });
     }
 
     fn poll_progress(&mut self, cx: &mut Context<'_>) -> Poll<anyhow::Result<()>> {
+        #[cfg(feature = "irtt")]
+        self.irtt.poll_tasks(cx)?;
         self.sync_clock()?;
         let now = Instant::now();
         let mut completions = Vec::new();
         self.icmp.poll_receive(cx, now, &mut completions)?;
-        #[cfg(feature = "irtt")]
-        self.irtt.poll_maintenance(cx, now, &mut completions);
-        let mut due = std::mem::take(&mut self.due);
         self.scheduler
-            .opportunities(now, &mut due, &mut self.withdrawn);
-        while let Some(target) = self.withdrawn.pop() {
-            self.discard(&target);
+            .opportunities(now, &mut self.due, &mut self.withdrawn);
+        for target in self.withdrawn.drain(..) {
+            self.icmp.discard(&target);
         }
-        for target in due.drain(..) {
-            match &target {
-                MeasurementTarget::IcmpEcho { .. } | MeasurementTarget::IcmpTimestamps { .. } => {
-                    match self.icmp.poll_send(&target, cx) {
-                        Poll::Ready(Some(accepted_at)) => {
-                            self.scheduler.committed(&target, accepted_at);
-                            trace!("Probe accepted: {target:?}");
-                        }
-                        Poll::Ready(None) => self.scheduler.withdraw(&target),
-                        Poll::Pending => {}
-                    }
+        for target in self.due.drain(..) {
+            match self.icmp.poll_send(&target, cx) {
+                Poll::Ready(Some(accepted_at)) => {
+                    self.scheduler.committed(&target, accepted_at);
+                    trace!("Probe accepted: {target:?}");
                 }
-                #[cfg(feature = "irtt")]
-                MeasurementTarget::Irtt { .. } => {
-                    if let Poll::Ready(progress) = self.irtt.poll_send(&target, cx) {
-                        if let Some(accepted_at) = progress.accepted_at {
-                            self.scheduler.committed(&target, accepted_at);
-                            trace!("Probe accepted: {target:?}");
-                        }
-                        if progress.failed {
-                            self.scheduler.withdraw(&target);
-                            self.irtt.discard(&target);
-                        }
-                    }
-                }
-                #[cfg(not(feature = "irtt"))]
-                MeasurementTarget::Irtt { .. } => unreachable!("validated plan"),
+                Poll::Ready(None) => self.scheduler.withdraw(&target),
+                Poll::Pending => {}
             }
         }
-        self.due = due;
         // Consumers must see readiness before the first usable measurement.
-        self.publish_status();
+        self.publish_icmp_readiness();
         self.sync_clock()?;
         for completion in completions {
             // Retired targets must not recreate integrity state with late replies.
@@ -238,33 +197,11 @@ impl MeasurementEngine {
             .next_deadline()
             .into_iter()
             .chain(self.icmp.next_deadline())
-            .chain({
-                #[cfg(feature = "irtt")]
-                {
-                    self.irtt.next_deadline()
-                }
-                #[cfg(not(feature = "irtt"))]
-                {
-                    None
-                }
-            })
             .min();
         if let Some(deadline) = deadline {
-            self.arm_timer(deadline, cx);
+            arm_timer(self.timer.as_mut(), deadline, cx);
         }
         Poll::Pending
-    }
-
-    /// Resetting re-registers with the timer driver, so skip it when the
-    /// pending deadline is already the one we want.
-    fn arm_timer(&mut self, deadline: Instant, cx: &mut Context<'_>) {
-        let deadline = deadline.into();
-        if self.timer.deadline() != deadline || self.timer.is_elapsed() {
-            self.timer.as_mut().reset(deadline);
-        }
-        if self.timer.as_mut().poll(cx).is_ready() {
-            cx.waker().wake_by_ref();
-        }
     }
 
     pub async fn run(mut self) -> anyhow::Result<()> {
@@ -280,14 +217,8 @@ impl MeasurementEngine {
                 self.publisher.integrity.local_clock_step(step.detected_at);
                 // Prepared ICMP packets already contain a realtime originate
                 // timestamp. Don't send one from before the detected change.
-                for target in self
-                    .plan
-                    .assignments
-                    .iter()
-                    .map(|a| a.target.clone())
-                    .collect::<Vec<_>>()
-                {
-                    self.discard(&target);
+                for assignment in &self.plan.assignments {
+                    self.icmp.discard(&assignment.target);
                 }
             }
         }
@@ -314,8 +245,8 @@ impl MeasurementEngine {
                     let revision = plan.revision;
                     if let Err(error) = self.apply(plan) {
                         warn!("Rejected measurement plan {revision}: {error:#}");
-                        self.rejected_revision = Some(revision);
-                        self.publish_status();
+                        self.applied
+                            .send_modify(|state| state.rejected_revision = Some(revision));
                     }
                 },
                 changed = stop.changed() => { changed.map_err(|_| ChannelClosed)?; if *stop.borrow() { return Ok(()); } },
@@ -325,25 +256,20 @@ impl MeasurementEngine {
     }
 
     async fn shutdown(&mut self) {
-        self.plan.assignments.clear();
-        self.icmp.retain(&HashSet::new());
+        self.applied.send_modify(|state| state.targets.clear());
         #[cfg(feature = "irtt")]
-        {
-            self.irtt.shutdown();
-            poll_fn(|cx| {
-                self.irtt
-                    .poll_maintenance(cx, Instant::now(), &mut Vec::new());
-                self.publish_status();
-                if self.irtt.is_closed() {
-                    return Poll::Ready(());
-                }
-                if let Some(deadline) = self.irtt.next_deadline() {
-                    self.arm_timer(deadline, cx);
-                }
-                Poll::Pending
-            })
-            .await;
-        }
-        self.publish_status();
+        self.irtt.shutdown().await;
+    }
+}
+
+/// Resetting re-registers with the timer driver, so skip it when the
+/// pending deadline is already the one we want.
+pub(super) fn arm_timer(mut timer: Pin<&mut Sleep>, deadline: Instant, cx: &mut Context<'_>) {
+    let deadline = deadline.into();
+    if timer.deadline() != deadline || timer.is_elapsed() {
+        timer.as_mut().reset(deadline);
+    }
+    if timer.poll(cx).is_ready() {
+        cx.waker().wake_by_ref();
     }
 }
