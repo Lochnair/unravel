@@ -265,9 +265,9 @@ dependencies = [
 
 [[package]]
 name = "irtt-client"
-version = "0.8.1"
+version = "0.8.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "10031aac99c1bb73f1b782c1f88cd5d8bf1c1ccd565a0a16a4557dfea491139e"
+checksum = "74f4098beeb2631ae48b6f146fb450f07f15eeafa7425bccbf1fcb4bcb074d32"
 dependencies = [
  "irtt-proto",
  "nix 0.32.0",
