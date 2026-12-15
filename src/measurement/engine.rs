@@ -6,18 +6,17 @@
 use super::irtt::IrttDriver;
 use super::{
     icmp::IcmpDriver,
-    integrity::MeasurementIntegrity,
-    model::{MeasurementEvent, MeasurementOutcome, MeasurementRole, MeasurementTarget},
+    model::{MeasurementEvent, MeasurementTarget},
     plan::{AppliedState, AppliedTarget, MeasurementPlan},
+    publisher::MeasurementPublisher,
     scheduler::ProbeScheduler,
 };
 use crate::{
-    error::ChannelClosed, metrics::Metric, metrics::MetricsSender, settings::NetworkSettings,
-    time::ClockStep,
+    error::ChannelClosed, metrics::MetricsSender, settings::NetworkSettings, time::ClockStep,
 };
 use log::{trace, warn};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::HashSet,
     future::{Future, poll_fn},
     pin::Pin,
     task::{Context, Poll},
@@ -34,40 +33,17 @@ pub struct MeasurementEngine {
     plan: MeasurementPlan,
     desired: watch::Receiver<MeasurementPlan>,
     applied: watch::Sender<AppliedState>,
-    measurements: broadcast::Sender<MeasurementEvent>,
+    publisher: MeasurementPublisher,
     stop: watch::Receiver<bool>,
-    icmp_status: BTreeMap<MeasurementTarget, bool>,
     /// Scratch for each pass's due and withdrawn targets, kept for capacity.
     due: Vec<MeasurementTarget>,
     withdrawn: Vec<MeasurementTarget>,
     timer: Pin<Box<tokio::time::Sleep>>,
     rejected_revision: Option<u64>,
-    integrity: MeasurementIntegrity,
     clock_steps: watch::Receiver<Option<ClockStep>>,
-    metrics: MetricsSender,
 }
 
 impl MeasurementEngine {
-    /// Raw one-way times are kept, including ones integrity rejected.
-    fn publish_metric(&self, event: &MeasurementEvent, role: MeasurementRole) {
-        let metric = match event.outcome {
-            MeasurementOutcome::Loss => Metric::loss(&event.target, role),
-            MeasurementOutcome::Reply { one_way, .. } => {
-                let Some(rtt_ms) = event.rtt_ms() else {
-                    return;
-                };
-                let one_way = one_way.map(|o| {
-                    (
-                        o.uplink.as_secs_f64() * 1000.0,
-                        o.downlink.as_secs_f64() * 1000.0,
-                    )
-                });
-                Metric::ping(&event.target, role, rtt_ms, one_way)
-            }
-        };
-        self.metrics.send(metric);
-    }
-
     pub fn new(
         settings: &NetworkSettings,
         desired: watch::Receiver<MeasurementPlan>,
@@ -91,16 +67,13 @@ impl MeasurementEngine {
             },
             desired,
             applied,
-            measurements,
+            publisher: MeasurementPublisher::new(measurements, metrics),
             stop,
-            icmp_status: BTreeMap::new(),
             due: Vec::new(),
             withdrawn: Vec::new(),
             timer: Box::pin(tokio::time::sleep(std::time::Duration::ZERO)),
             rejected_revision: None,
-            integrity: MeasurementIntegrity::default(),
             clock_steps,
-            metrics,
         };
         engine.apply(initial)?;
         Ok(engine)
@@ -116,26 +89,12 @@ impl MeasurementEngine {
             plan.revision != self.plan.revision || plan == self.plan,
             "measurement plan changed without a new revision"
         );
-        let schedules = plan
-            .assignments
-            .iter()
-            .map(|a| (a.target.clone(), a.schedule))
-            .collect::<Vec<_>>();
-        for target in self.scheduler.reconcile(&schedules, Instant::now()) {
+        for target in self.scheduler.reconcile(&plan.assignments, Instant::now()) {
             self.discard(&target);
         }
-        let icmp_targets = plan
-            .assignments
-            .iter()
-            .filter(|a| !matches!(a.target, MeasurementTarget::Irtt { .. }))
-            .map(|a| a.target.clone())
-            .collect::<HashSet<_>>();
-        self.icmp.retain(&icmp_targets);
-        self.icmp_status
-            .retain(|target, _| icmp_targets.contains(target));
-        for target in icmp_targets {
-            self.icmp_status.entry(target).or_insert(false);
-        }
+        let targets = plan.assignments.iter().map(|a| a.target.clone()).collect();
+        self.icmp.retain(&targets);
+        self.publisher.integrity.retain(&targets);
         #[cfg(feature = "irtt")]
         self.irtt.reconcile(
             &plan
@@ -146,8 +105,6 @@ impl MeasurementEngine {
                 .collect::<Vec<_>>(),
             plan.active_interval,
         );
-        self.integrity
-            .retain(&plan.assignments.iter().map(|a| a.target.clone()).collect());
         self.plan = plan;
         self.rejected_revision = None;
         self.publish_status();
@@ -163,7 +120,7 @@ impl MeasurementEngine {
     fn is_ready(&self, target: &MeasurementTarget) -> bool {
         match target {
             MeasurementTarget::IcmpEcho { .. } | MeasurementTarget::IcmpTimestamps { .. } => {
-                self.icmp_status[target]
+                self.icmp.is_ready(target)
             }
             #[cfg(feature = "irtt")]
             MeasurementTarget::Irtt { .. } => self.irtt.is_ready(target),
@@ -220,25 +177,8 @@ impl MeasurementEngine {
     fn poll_progress(&mut self, cx: &mut Context<'_>) -> Poll<anyhow::Result<()>> {
         self.sync_clock()?;
         let now = Instant::now();
-        let mut completions = self.icmp.expire(now);
-        // Bound ICMP receive work even on a continuously readable raw socket.
-        // Pending leaves the socket holding our waker; only a spent budget
-        // needs another pass.
-        let mut drained = false;
-        for _ in 0..32 {
-            match self.icmp.poll_receive(cx) {
-                Poll::Ready(Ok(Some(event))) => completions.push(event),
-                Poll::Ready(Ok(None)) => {}
-                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                Poll::Pending => {
-                    drained = true;
-                    break;
-                }
-            }
-        }
-        if !drained {
-            cx.waker().wake_by_ref();
-        }
+        let mut completions = Vec::new();
+        self.icmp.poll_receive(cx, now, &mut completions)?;
         #[cfg(feature = "irtt")]
         self.irtt.poll_maintenance(cx, now, &mut completions);
         let mut due = std::mem::take(&mut self.due);
@@ -247,28 +187,15 @@ impl MeasurementEngine {
         while let Some(target) = self.withdrawn.pop() {
             self.discard(&target);
         }
-        // A correlated reply proves ICMP receive readiness. A later send error
-        // in this poll takes precedence over that reply.
-        for completion in &completions {
-            if matches!(completion.outcome, MeasurementOutcome::Reply { .. })
-                && let Some(ready) = self.icmp_status.get_mut(&completion.target)
-            {
-                *ready = true;
-            }
-        }
         for target in due.drain(..) {
             match &target {
                 MeasurementTarget::IcmpEcho { .. } | MeasurementTarget::IcmpTimestamps { .. } => {
                     match self.icmp.poll_send(&target, cx) {
-                        Poll::Ready(Ok(accepted_at)) => {
+                        Poll::Ready(Some(accepted_at)) => {
                             self.scheduler.committed(&target, accepted_at);
                             trace!("Probe accepted: {target:?}");
                         }
-                        Poll::Ready(Err(error)) => {
-                            warn!("ICMP {target:?} send failed: {error:#}");
-                            self.scheduler.withdraw(&target);
-                            *self.icmp_status.get_mut(&target).unwrap() = false;
-                        }
+                        Poll::Ready(None) => self.scheduler.withdraw(&target),
                         Poll::Pending => {}
                     }
                 }
@@ -293,7 +220,7 @@ impl MeasurementEngine {
         // Consumers must see readiness before the first usable measurement.
         self.publish_status();
         self.sync_clock()?;
-        for mut completion in completions {
+        for completion in completions {
             // Retired targets must not recreate integrity state with late replies.
             let Some(role) = self
                 .plan
@@ -304,19 +231,7 @@ impl MeasurementEngine {
             else {
                 continue;
             };
-            self.integrity.assess(&mut completion);
-            self.publish_metric(&completion, role);
-            if let MeasurementOutcome::Reply {
-                one_way: Some(owd), ..
-            } = completion.outcome
-                && let super::model::OneWayStatus::Unusable(reason) = owd.status
-            {
-                trace!(
-                    "Rejected directional timing: {} {completion:?}",
-                    reason.reason()
-                );
-            }
-            let _ = self.measurements.send(completion);
+            self.publisher.publish(completion, role);
         }
         let deadline = self
             .scheduler
@@ -362,7 +277,7 @@ impl MeasurementEngine {
         if self.clock_steps.has_changed().map_err(|_| ChannelClosed)? {
             let step = *self.clock_steps.borrow_and_update();
             if let Some(step) = step {
-                self.integrity.local_clock_step(step.detected_at);
+                self.publisher.integrity.local_clock_step(step.detected_at);
                 // Prepared ICMP packets already contain a realtime originate
                 // timestamp. Don't send one from before the detected change.
                 for target in self
@@ -411,7 +326,6 @@ impl MeasurementEngine {
 
     async fn shutdown(&mut self) {
         self.plan.assignments.clear();
-        self.icmp_status.clear();
         self.icmp.retain(&HashSet::new());
         #[cfg(feature = "irtt")]
         {

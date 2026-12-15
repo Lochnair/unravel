@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
-use super::model::MeasurementTarget;
+use super::{model::MeasurementTarget, plan::MeasurementAssignment};
 use std::{
     collections::BTreeMap,
     time::{Duration, Instant},
@@ -73,18 +73,21 @@ impl ProbeScheduler {
     /// The engine validates the complete plan before calling this method.
     pub fn reconcile(
         &mut self,
-        assignments: &[(MeasurementTarget, ProbeSchedule)],
+        assignments: &[MeasurementAssignment],
         now: Instant,
     ) -> Vec<MeasurementTarget> {
         let mut withdrawn = Vec::new();
         self.targets.retain(|target, state| {
-            let keep = assignments.iter().any(|(wanted, _)| wanted == target);
+            let keep = assignments.iter().any(|a| &a.target == target);
             if !keep && state.pending.is_some() {
                 withdrawn.push(target.clone());
             }
             keep
         });
-        for (target, schedule) in assignments {
+        for MeasurementAssignment {
+            target, schedule, ..
+        } in assignments
+        {
             let schedule = *schedule;
             match self.targets.get_mut(target) {
                 Some(state) if state.schedule == schedule => {}
