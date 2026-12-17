@@ -39,7 +39,8 @@ const HISTORY_MAX_AGE_SECS: u64 = 6 * 3600;
 const HISTORY_HEADER: &str = "unravel-history 1";
 
 /// SQMA's own configuration, read from `law.sqma`.
-#[derive(Clone, Debug, Deserialize, garde::Validate, schemars::JsonSchema)]
+#[derive(Clone, Debug, Deserialize, garde::Validate)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(default, deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub(crate) struct SqmaSettings {
