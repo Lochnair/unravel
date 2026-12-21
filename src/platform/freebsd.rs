@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
+use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::ffi::CString;
 use std::io;
@@ -9,8 +10,11 @@ use std::mem::{MaybeUninit, size_of};
 use std::ptr;
 
 use log::{debug, warn};
+use tokio::sync::mpsc;
 
-use crate::platform::{InterfaceStats, PlatformOps};
+use crate::platform::{
+    InterfaceIssue, InterfaceStats, LinkMonitorOps, LinkUpdate, PlatformOps, WatchedInterface,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum FreeBsdInterfaceStatsError {
@@ -45,9 +49,25 @@ pub(crate) enum FreeBsdInterfaceStatsError {
 #[derive(Debug, Default)]
 pub(crate) struct Platform {}
 
+pub(crate) struct NoopLinkMonitor;
+
+impl LinkMonitorOps for NoopLinkMonitor {
+    type Error = Infallible;
+
+    fn initial_issues(&self) -> BTreeMap<String, InterfaceIssue> {
+        BTreeMap::new()
+    }
+
+    async fn run(self, _tx: mpsc::Sender<LinkUpdate>) -> Result<(), Self::Error> {
+        std::future::pending().await
+    }
+}
+
 impl PlatformOps for Platform {
     type StatsError = FreeBsdInterfaceStatsError;
     type ShaperError = Infallible;
+    type MonitorError = Infallible;
+    type LinkMonitor = NoopLinkMonitor;
 
     async fn read_stats(&self, interface: &str) -> Result<InterfaceStats, Self::StatsError> {
         let interface_name = CString::new(interface)
@@ -126,6 +146,13 @@ impl PlatformOps for Platform {
 
     async fn wire_packet_bytes(&self, _interface: &str) -> Result<Option<u32>, Self::ShaperError> {
         Ok(None)
+    }
+
+    async fn open_link_monitor(
+        &self,
+        _interfaces: Vec<WatchedInterface>,
+    ) -> Result<Self::LinkMonitor, Self::MonitorError> {
+        Ok(NoopLinkMonitor)
     }
 }
 

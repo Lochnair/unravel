@@ -68,7 +68,9 @@ pub struct IcmpDriver {
 }
 
 impl IcmpDriver {
-    pub fn new(#[allow(unused)] settings: &NetworkSettings) -> anyhow::Result<Self> {
+    fn open_socket(
+        #[allow(unused)] settings: &NetworkSettings,
+    ) -> anyhow::Result<AsyncIcmpV4Socket> {
         #[allow(unused_mut)]
         let mut socket = IcmpSocket4::new()?;
 
@@ -88,9 +90,13 @@ impl IcmpDriver {
         }
 
         socket.enable_receive_metadata()?;
+        Ok(socket.into_tokio()?)
+    }
+
+    pub fn new(settings: &NetworkSettings) -> anyhow::Result<Self> {
         let identifier = (std::process::id() & 0xffff) as u16;
         Ok(Self {
-            socket: socket.into_tokio()?,
+            socket: Self::open_socket(settings)?,
             ready: HashSet::new(),
             identifier,
             next_sequence: 0,
@@ -99,6 +105,22 @@ impl IcmpDriver {
             lease_expiry: VecDeque::new(),
             prepared: HashMap::new(),
         })
+    }
+
+    /// Clears active probes and readiness while keeping sequence leases so late
+    /// replies after a brief outage cannot be misattributed.
+    pub fn pause(&mut self) {
+        self.ready.clear();
+        self.inflight.clear();
+        self.prepared.clear();
+    }
+
+    /// Reopens the ICMP socket (needed after a `SO_BINDTODEVICE` interface is
+    /// recreated with a new OS index) and clears active probes.
+    pub fn rebind(&mut self, settings: &NetworkSettings) -> anyhow::Result<()> {
+        self.socket = Self::open_socket(settings)?;
+        self.pause();
+        Ok(())
     }
 
     pub fn retain(&mut self, targets: &HashSet<MeasurementTarget>) {

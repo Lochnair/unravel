@@ -219,6 +219,11 @@ impl Backend for LuaBackend {
                 }
                 Event::Timer(now) => function.call::<()>((law, *now, ctx)),
                 Event::ClockStep => function.call::<()>((law, ctx)),
+                Event::LinkChange { healthy } => {
+                    let t = lua.create_table()?;
+                    t.set("healthy", *healthy)?;
+                    function.call::<()>((law, t, ctx))
+                }
             }
         })?;
         Ok(())

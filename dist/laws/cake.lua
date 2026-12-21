@@ -510,6 +510,9 @@ end
 
 function law:on_timer(now, ctx)
   self.now = math.max(self.now, now)
+  if not self.last_reply then
+    self.last_reply = now
+  end
   if not self.timed_out and now - self.last_reply > self.config.reply_timeout_s then
     self.timed_out = true
     ctx:log("warn", string.format(
@@ -530,6 +533,16 @@ function law:on_clock_step(ctx)
   self.settle_pending = true
   -- Restart the reply timeout too, so the settle period does not trip it.
   self.last_reply = self.now
+end
+
+function law:on_link_change(event, ctx)
+  if event.healthy then
+    self.settle_pending = true
+    self.timed_out = false
+    -- Re-anchor reply timeout on the next tick or reply so the outage
+    -- duration does not trip reply_timeout_s on recovery.
+    self.last_reply = nil
+  end
 end
 
 return law

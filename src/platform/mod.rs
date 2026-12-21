@@ -2,15 +2,72 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
+use std::collections::BTreeMap;
+use std::fmt;
+
+use tokio::sync::mpsc;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct InterfaceStats {
     pub(crate) rx_bytes: u64,
     pub(crate) tx_bytes: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WatchedInterface {
+    pub(crate) name: String,
+    pub(crate) require_qdisc: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InterfaceIssue {
+    Missing,
+    AdminDown,
+    NoCarrier,
+    NoQdisc,
+}
+
+impl InterfaceIssue {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            InterfaceIssue::Missing => "missing",
+            InterfaceIssue::AdminDown => "admin_down",
+            InterfaceIssue::NoCarrier => "no_carrier",
+            InterfaceIssue::NoQdisc => "no_qdisc",
+        }
+    }
+}
+
+impl fmt::Display for InterfaceIssue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LinkUpdate {
+    pub(crate) interface: String,
+    pub(crate) issue: Option<InterfaceIssue>,
+    /// True when the interface's OS index changed (recreated or renamed in),
+    /// signaling that `SO_BINDTODEVICE` sockets must be reopened.
+    pub(crate) recreated: bool,
+    /// True when the root CAKE qdisc was replaced in-place (handle changed).
+    pub(crate) qdisc_replaced: bool,
+}
+
+pub(crate) trait LinkMonitorOps: Send + 'static {
+    type Error: std::error::Error + Send + Sync + 'static;
+
+    fn initial_issues(&self) -> BTreeMap<String, InterfaceIssue>;
+
+    async fn run(self, tx: mpsc::Sender<LinkUpdate>) -> Result<(), Self::Error>;
+}
+
 pub(crate) trait PlatformOps {
     type StatsError: std::error::Error;
     type ShaperError: std::error::Error;
+    type MonitorError: std::error::Error + Send + Sync + 'static;
+    type LinkMonitor: LinkMonitorOps<Error = Self::MonitorError>;
 
     async fn read_stats(&self, interface: &str) -> Result<InterfaceStats, Self::StatsError>;
 
@@ -24,6 +81,15 @@ pub(crate) trait PlatformOps {
         bandwidth_kbit: u64,
         dry_run: bool,
     ) -> Result<(), Self::ShaperError>;
+
+    fn is_transient_shaper_error(_err: &Self::ShaperError) -> bool {
+        false
+    }
+
+    async fn open_link_monitor(
+        &self,
+        interfaces: Vec<WatchedInterface>,
+    ) -> Result<Self::LinkMonitor, Self::MonitorError>;
 }
 
 #[cfg_attr(target_os = "linux", path = "linux.rs")]

@@ -12,23 +12,27 @@ use super::{
     scheduler::ProbeScheduler,
 };
 use crate::{
-    error::ChannelClosed, metrics::MetricsSender, settings::NetworkSettings, time::ClockStep,
+    error::ChannelClosed, metrics::MetricsSender, runtime::LinkHealth, settings::NetworkSettings,
+    time::ClockStep,
 };
 use log::{trace, warn};
 use std::{
     future::{Future, poll_fn},
     pin::Pin,
     task::{Context, Poll},
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tokio::{
     sync::{broadcast, watch},
     time::Sleep,
 };
 
+const ICMP_REBIND_RETRY: Duration = Duration::from_secs(1);
+
 /// Applies measurement plans and runs the ICMP probes. IRTT sessions run in
 /// tasks of their own, which publish their readiness and results directly.
 pub struct MeasurementEngine {
+    settings: NetworkSettings,
     scheduler: ProbeScheduler,
     icmp: IcmpDriver,
     #[cfg(feature = "irtt")]
@@ -43,9 +47,14 @@ pub struct MeasurementEngine {
     withdrawn: Vec<MeasurementTarget>,
     timer: Pin<Box<Sleep>>,
     clock_steps: watch::Receiver<Option<ClockStep>>,
+    link_health: watch::Receiver<LinkHealth>,
+    paused: bool,
+    last_recovery_id: u64,
+    icmp_rebind_at: Option<Instant>,
 }
 
 impl MeasurementEngine {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         settings: &NetworkSettings,
         desired: watch::Receiver<MeasurementPlan>,
@@ -53,12 +62,17 @@ impl MeasurementEngine {
         measurements: broadcast::Sender<MeasurementEvent>,
         stop: watch::Receiver<bool>,
         clock_steps: watch::Receiver<Option<ClockStep>>,
+        link_health: watch::Receiver<LinkHealth>,
         metrics: MetricsSender,
     ) -> anyhow::Result<Self> {
         let initial = desired.borrow().clone();
         initial.validate()?;
+        let initial_health = link_health.borrow().clone();
+        let paused = !initial_health.is_healthy();
+        let last_recovery_id = initial_health.last_recovery.map_or(0, |r| r.id);
         let epoch = Instant::now();
         let mut engine = Self {
+            settings: settings.clone(),
             scheduler: ProbeScheduler::new(epoch),
             icmp: IcmpDriver::new(settings)?,
             #[cfg(feature = "irtt")]
@@ -83,6 +97,10 @@ impl MeasurementEngine {
             withdrawn: Vec::new(),
             timer: Box::pin(tokio::time::sleep(std::time::Duration::ZERO)),
             clock_steps,
+            link_health,
+            paused,
+            last_recovery_id,
+            icmp_rebind_at: None,
         };
         engine.apply(initial)?;
         Ok(engine)
@@ -115,21 +133,29 @@ impl MeasurementEngine {
         // them under its lock, so that each task sees its own assignment.
         self.applied.send_modify(|state| {
             #[cfg(feature = "irtt")]
-            self.irtt.retain(&plan);
+            if self.paused {
+                self.irtt.retire_all();
+            } else {
+                self.irtt.retain(&plan);
+            }
             state.targets = plan
                 .assignments
                 .iter()
                 .map(|assignment| AppliedTarget {
-                    ready: match &assignment.target {
-                        #[cfg(feature = "irtt")]
-                        target @ MeasurementTarget::Irtt { .. } => {
-                            self.irtt.assign(assignment, now)
-                                && state
-                                    .targets
-                                    .iter()
-                                    .any(|t| t.ready && &t.assignment.target == target)
+                    ready: if self.paused {
+                        false
+                    } else {
+                        match &assignment.target {
+                            #[cfg(feature = "irtt")]
+                            target @ MeasurementTarget::Irtt { .. } => {
+                                self.irtt.assign(assignment, now)
+                                    && state
+                                        .targets
+                                        .iter()
+                                        .any(|t| t.ready && &t.assignment.target == target)
+                            }
+                            target => self.icmp.is_ready(target),
                         }
-                        target => self.icmp.is_ready(target),
                     },
                     assignment: assignment.clone(),
                 })
@@ -158,8 +184,31 @@ impl MeasurementEngine {
     fn poll_progress(&mut self, cx: &mut Context<'_>) -> Poll<anyhow::Result<()>> {
         #[cfg(feature = "irtt")]
         self.irtt.poll_tasks(cx)?;
+        self.sync_link_health()?;
         self.sync_clock()?;
+        if self.paused {
+            return Poll::Pending;
+        }
         let now = Instant::now();
+        if let Some(retry_at) = self.icmp_rebind_at {
+            if now < retry_at {
+                arm_timer(self.timer.as_mut(), retry_at, cx);
+                return Poll::Pending;
+            }
+            match self.icmp.rebind(&self.settings) {
+                Ok(()) => {
+                    self.icmp_rebind_at = None;
+                    self.scheduler.reset(now);
+                }
+                Err(error) => {
+                    warn!("Retrying ICMP socket rebind failed: {error:#}");
+                    let next = now + ICMP_REBIND_RETRY;
+                    self.icmp_rebind_at = Some(next);
+                    arm_timer(self.timer.as_mut(), next, cx);
+                    return Poll::Pending;
+                }
+            }
+        }
         let mut completions = Vec::new();
         self.icmp.poll_receive(cx, now, &mut completions)?;
         self.scheduler
@@ -211,6 +260,75 @@ impl MeasurementEngine {
         result
     }
 
+    fn sync_link_health(&mut self) -> anyhow::Result<()> {
+        if !self.link_health.has_changed().map_err(|_| ChannelClosed)? {
+            return Ok(());
+        }
+        let health = self.link_health.borrow_and_update().clone();
+        if !health.is_healthy() {
+            if !self.paused {
+                self.paused = true;
+                self.icmp.pause();
+                #[cfg(feature = "irtt")]
+                self.irtt.retire_all();
+                self.applied.send_modify(|state| {
+                    for target in &mut state.targets {
+                        target.ready = false;
+                    }
+                });
+            }
+            return Ok(());
+        }
+
+        let recovery = health
+            .last_recovery
+            .filter(|recovery| recovery.id > self.last_recovery_id);
+        if let Some(recovery) = recovery {
+            self.last_recovery_id = recovery.id;
+        }
+        if !self.paused && recovery.is_none() {
+            return Ok(());
+        }
+
+        let recreated = recovery.is_some_and(|r| r.recreated);
+        self.paused = false;
+        let now = Instant::now();
+        if recreated || self.icmp_rebind_at.is_some() {
+            match self.icmp.rebind(&self.settings) {
+                Ok(()) => self.icmp_rebind_at = None,
+                Err(error) => {
+                    warn!("Failed to rebind ICMP socket after link recovery: {error:#}");
+                    self.icmp_rebind_at = Some(now + ICMP_REBIND_RETRY);
+                    self.icmp.pause();
+                }
+            }
+        } else {
+            self.icmp.pause();
+        }
+
+        self.scheduler.reset(now);
+
+        self.applied.send_modify(|state| {
+            #[cfg(feature = "irtt")]
+            {
+                if recreated {
+                    self.irtt.retire_all();
+                }
+                self.irtt.retain(&self.plan);
+                for assignment in &self.plan.assignments {
+                    if matches!(assignment.target, MeasurementTarget::Irtt { .. }) {
+                        self.irtt.assign(assignment, now);
+                    }
+                }
+            }
+            for target in &mut state.targets {
+                target.ready = false;
+            }
+        });
+
+        Ok(())
+    }
+
     fn sync_clock(&mut self) -> anyhow::Result<()> {
         if self.clock_steps.has_changed().map_err(|_| ChannelClosed)? {
             let step = *self.clock_steps.borrow_and_update();
@@ -230,12 +348,17 @@ impl MeasurementEngine {
         let mut desired = self.desired.clone();
         let mut stop = self.stop.clone();
         let mut clock_steps = self.clock_steps.clone();
+        let mut link_health = self.link_health.clone();
         if *stop.borrow() {
             return Ok(());
         }
         loop {
             tokio::select! {
                 biased;
+                changed = link_health.changed() => {
+                    changed.map_err(|_| ChannelClosed)?;
+                    self.sync_link_health()?;
+                },
                 changed = clock_steps.changed() => {
                     changed.map_err(|_| ChannelClosed)?;
                     self.sync_clock()?;

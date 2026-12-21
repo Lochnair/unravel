@@ -130,6 +130,7 @@ impl State {
 
     fn status(&self) -> Table {
         let traffic = self.runtime.traffic();
+        let health = self.runtime.current_link_health();
         let reflectors = self.applied.borrow().active_targets().len();
         let mut table = Table::new()
             .with("version", VERSION)
@@ -140,7 +141,15 @@ impl State {
                 "uptime",
                 i64::try_from(self.started.elapsed().as_secs()).unwrap_or(i64::MAX),
             )
+            .with("healthy", health.is_healthy())
             .with("reflectors", i32::try_from(reflectors).unwrap_or(i32::MAX));
+        if !health.issues.is_empty() {
+            let mut issues = Table::new();
+            for (interface, issue) in &health.issues {
+                issues.push(interface.as_str(), issue.as_str());
+            }
+            table.push("link_issues", issues);
+        }
         for direction in [Direction::Download, Direction::Upload] {
             let Some(shaper) = self.runtime.shaper(direction) else {
                 continue;

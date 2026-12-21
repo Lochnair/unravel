@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
+use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::ffi::{CString, NulError};
 use std::io;
@@ -11,8 +12,11 @@ use std::ptr;
 use log::debug;
 use log::warn;
 use thiserror::Error;
+use tokio::sync::mpsc;
 
-use crate::platform::{InterfaceStats, PlatformOps};
+use crate::platform::{
+    InterfaceIssue, InterfaceStats, LinkMonitorOps, LinkUpdate, PlatformOps, WatchedInterface,
+};
 
 const ROUTE_MESSAGE_PREFIX_LEN: usize = size_of::<libc::c_ushort>() + 2;
 const SYSCTL_FETCH_ATTEMPTS: usize = 3;
@@ -46,9 +50,25 @@ pub(crate) enum MacOsInterfaceStatsError {
 #[derive(Debug, Default)]
 pub(crate) struct Platform {}
 
+pub(crate) struct NoopLinkMonitor;
+
+impl LinkMonitorOps for NoopLinkMonitor {
+    type Error = Infallible;
+
+    fn initial_issues(&self) -> BTreeMap<String, InterfaceIssue> {
+        BTreeMap::new()
+    }
+
+    async fn run(self, _tx: mpsc::Sender<LinkUpdate>) -> Result<(), Self::Error> {
+        std::future::pending().await
+    }
+}
+
 impl PlatformOps for Platform {
     type StatsError = MacOsInterfaceStatsError;
     type ShaperError = Infallible;
+    type MonitorError = Infallible;
+    type LinkMonitor = NoopLinkMonitor;
 
     async fn read_stats(&self, interface: &str) -> Result<InterfaceStats, Self::StatsError> {
         let interface_name =
@@ -85,6 +105,13 @@ impl PlatformOps for Platform {
 
     async fn wire_packet_bytes(&self, _interface: &str) -> Result<Option<u32>, Self::ShaperError> {
         Ok(None)
+    }
+
+    async fn open_link_monitor(
+        &self,
+        _interfaces: Vec<WatchedInterface>,
+    ) -> Result<Self::LinkMonitor, Self::MonitorError> {
+        Ok(NoopLinkMonitor)
     }
 }
 
