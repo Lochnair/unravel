@@ -13,14 +13,15 @@ pub(crate) use store::LawStore;
 
 use std::{path::Path, time::Duration};
 
-use anyhow::Context;
-
-use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::{diagnostics::DiagnosticsSender, settings::Settings};
+use crate::{
+    diagnostics::DiagnosticsSender,
+    settings::{self, Settings},
+};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum LawKind {
     Script,
@@ -73,25 +74,28 @@ pub(crate) fn build(
     }
 }
 
-/// The configuration's JSON Schema. With a script, `law.script` lists the
+/// The configuration's schema. With a script, `law.script` lists the
 /// options that script declares.
 pub(crate) fn config_schema_json(script: Option<&Path>) -> anyhow::Result<String> {
-    let mut schema = serde_json::to_value(Settings::json_schema())?;
-    if let Some(path) = script {
-        *schema
-            .pointer_mut("/properties/law/properties/script")
-            .context("the configuration schema has no law.script")? = script_schema(path)?;
-    }
-    Ok(serde_json::to_string_pretty(&schema)?)
+    let Some(path) = script else {
+        return Ok(settings::SCHEMA.trim_end().to_owned());
+    };
+    script_schema(path)
 }
 
 #[cfg(feature = "lua")]
-fn script_schema(path: &Path) -> anyhow::Result<serde_json::Value> {
-    Ok(script::ScriptLaw::inspect(path)?.json_schema())
+fn script_schema(path: &Path) -> anyhow::Result<String> {
+    use anyhow::Context as _;
+    let mut schema: serde_json::Value = serde_json::from_str(settings::SCHEMA)?;
+    *schema
+        .pointer_mut("/properties/law/properties/script")
+        .context("the configuration schema has no law.script")? =
+        script::ScriptLaw::inspect(path)?.json_schema();
+    Ok(serde_json::to_string_pretty(&schema)?)
 }
 
 #[cfg(not(feature = "lua"))]
-fn script_schema(path: &Path) -> anyhow::Result<serde_json::Value> {
+fn script_schema(path: &Path) -> anyhow::Result<String> {
     anyhow::bail!(
         "cannot read {}: built without a script backend",
         path.display()
