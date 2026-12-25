@@ -184,6 +184,7 @@ impl App {
             measurement_tx,
             stop_rx,
             runtime.clock_steps(),
+            runtime.link_health(),
             metrics.clone(),
         )?;
 
@@ -212,6 +213,7 @@ impl App {
             plan_tx,
             applied_rx,
             manager_measurements,
+            runtime.link_health(),
             metrics.clone(),
         )?;
 

@@ -3,17 +3,25 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use std::{
+    collections::BTreeMap,
     sync::Arc,
     time::{Duration, Instant},
 };
 
-use log::{error, warn};
-use tokio::{sync::watch, time};
+use anyhow::Context;
+use log::{debug, error, info, warn};
+use tokio::{
+    sync::{Mutex, mpsc, watch},
+    time,
+};
 
 use crate::{
     metrics::{Metric, MetricsSender},
-    platform::{InterfaceStats, Platform, PlatformOps},
-    settings::Settings,
+    platform::{
+        InterfaceIssue, InterfaceStats, LinkMonitorOps, LinkUpdate, Platform, PlatformOps,
+        WatchedInterface,
+    },
+    settings::{NetworkSettings, Settings},
     time::{CLOCK_SAMPLE_INTERVAL, ClockStep, ClockTracker},
 };
 
@@ -121,18 +129,67 @@ pub struct TrafficRates {
     pub tx_kbps: f64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LinkRecovery {
+    pub(crate) id: u64,
+    pub(crate) recreated: bool,
+    pub(crate) qdisc_reset: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LinkHealth {
+    pub(crate) issues: BTreeMap<String, InterfaceIssue>,
+    pub(crate) last_recovery: Option<LinkRecovery>,
+}
+
+impl LinkHealth {
+    pub(crate) fn is_healthy(&self) -> bool {
+        self.issues.is_empty()
+    }
+
+    pub(crate) fn is_interface_healthy(&self, interface: &str) -> bool {
+        !self.issues.contains_key(interface)
+    }
+}
+
 pub struct Runtime {
     platform: Arc<Platform>,
+    link_monitor: Mutex<Option<<Platform as PlatformOps>::LinkMonitor>>,
 
     traffic_interface: String,
     sample_interval: Duration,
     traffic_tx: watch::Sender<Option<TrafficRates>>,
     clock_steps_tx: watch::Sender<Option<ClockStep>>,
+    link_health_tx: watch::Sender<LinkHealth>,
 
     download: Option<Shaper>,
     upload: Option<Shaper>,
     dry_run: bool,
     metrics: MetricsSender,
+}
+
+fn watched_interfaces(network: &NetworkSettings) -> Vec<WatchedInterface> {
+    let mut watched: Vec<WatchedInterface> = Vec::new();
+    for interface in [network.download_interface(), network.upload_interface()]
+        .into_iter()
+        .flatten()
+    {
+        if !watched.iter().any(|w| w.name == interface) {
+            watched.push(WatchedInterface {
+                name: interface.to_owned(),
+                require_qdisc: true,
+            });
+        }
+    }
+    if let Some(device) = network.measurement_bind_device.as_deref()
+        && !watched.iter().any(|w| w.name == device)
+    {
+        watched.push(WatchedInterface {
+            name: device.to_owned(),
+            require_qdisc: false,
+        });
+    }
+    watched
 }
 
 impl Runtime {
@@ -148,11 +205,27 @@ impl Runtime {
             .traffic_interface()
             .ok_or_else(|| anyhow::anyhow!("At least one shaping interface must be configured"))?
             .to_owned();
+        let watched = watched_interfaces(&settings.network);
+        let monitor = platform
+            .open_link_monitor(watched)
+            .await
+            .context("Opening link health monitor")?;
+        let initial_issues = monitor.initial_issues();
+        for (interface, issue) in &initial_issues {
+            warn!("Starting paused: interface {interface} is {issue}");
+        }
+        let link_health_tx = watch::channel(LinkHealth {
+            issues: initial_issues,
+            last_recovery: None,
+        })
+        .0;
         Ok(Runtime {
+            link_monitor: Mutex::new(Some(monitor)),
             traffic_interface,
             sample_interval,
             traffic_tx,
             clock_steps_tx: watch::channel(None).0,
+            link_health_tx,
             download: match settings.network.download_interface() {
                 Some(interface) => Some(
                     Shaper::new(
@@ -192,12 +265,28 @@ impl Runtime {
         let mut clock_ticker = time::interval(CLOCK_SAMPLE_INTERVAL);
         clock_ticker.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
 
-        let mut previous = self
-            .platform
-            .read_stats(&self.traffic_interface)
-            .await
-            .ok()
-            .map(|stats| (Instant::now(), stats));
+        let monitor = self.link_monitor.lock().await.take();
+        let (link_tx, mut link_rx) = mpsc::channel(64);
+        let monitor_fut = async move {
+            match monitor {
+                Some(monitor) => monitor.run(link_tx).await.map_err(anyhow::Error::from),
+                None => std::future::pending().await,
+            }
+        };
+        tokio::pin!(monitor_fut);
+
+        let mut health_tracker =
+            LinkHealthTracker::new(self.link_health_tx.borrow().issues.clone());
+
+        let mut previous = if self.link_health_tx.borrow().is_healthy() {
+            self.platform
+                .read_stats(&self.traffic_interface)
+                .await
+                .ok()
+                .map(|stats| (Instant::now(), stats))
+        } else {
+            None
+        };
 
         let mut ticker = time::interval_at(
             time::Instant::now() + self.sample_interval,
@@ -208,6 +297,14 @@ impl Runtime {
 
         loop {
             tokio::select! {
+                biased;
+                result = &mut monitor_fut => {
+                    result.context("Link health monitor failed")?;
+                    anyhow::bail!("Link health monitor exited unexpectedly");
+                }
+                Some(update) = link_rx.recv() => {
+                    self.handle_link_update(&mut health_tracker, update).await?;
+                }
                 _ = clock_ticker.tick() => {
                     if let Some(step) = clock.sample() {
                         warn!("Local clock stepped by {:.3} seconds", step.delta_secs);
@@ -219,6 +316,72 @@ impl Runtime {
         }
     }
 
+    async fn handle_link_update(
+        &self,
+        tracker: &mut LinkHealthTracker,
+        update: LinkUpdate,
+    ) -> anyhow::Result<()> {
+        match tracker.apply(update) {
+            LinkTransition::Unhealthy { interface, issue } => {
+                self.link_health_tx.send_replace(tracker.health.clone());
+                warn!(
+                    "Interface {interface} unhealthy ({issue}); pausing shaping and measurements"
+                );
+                self.metrics.send(
+                    Metric::event("link_unhealthy", issue.as_str(), None)
+                        .tag("interface", &interface),
+                );
+            }
+            LinkTransition::Recovered { recovery } => {
+                self.link_health_tx.send_replace(tracker.health.clone());
+                info!("All monitored interfaces healthy; resuming");
+                self.metrics.send(Metric::event("link_recovered", "", None));
+                if !self.dry_run {
+                    for direction in [Direction::Download, Direction::Upload] {
+                        let Some(shaper) = self.shaper(direction) else {
+                            continue;
+                        };
+                        let Some(rate) = shaper.rate_kbps() else {
+                            continue;
+                        };
+                        if recovery.qdisc_reset || recovery.recreated {
+                            info!(
+                                "Re-applying {direction:?} shaper rate after recovery: {rate:.0} kbps"
+                            );
+                        }
+                        self.set_rate(direction, rate).await?;
+                    }
+                }
+            }
+            LinkTransition::QdiscReplaced { interface } => {
+                warn!("Root CAKE qdisc on {interface} was replaced");
+                self.metrics
+                    .send(Metric::event("qdisc_replaced", "", None).tag("interface", &interface));
+                if !self.dry_run {
+                    for direction in [Direction::Download, Direction::Upload] {
+                        let Some(shaper) = self.shaper(direction) else {
+                            continue;
+                        };
+                        if shaper.interface != interface {
+                            continue;
+                        }
+                        if let Some(rate) = shaper.rate_kbps() {
+                            info!(
+                                "Re-applying {direction:?} shaper rate on replaced qdisc: {rate:.0} kbps"
+                            );
+                            self.set_rate(direction, rate).await?;
+                        }
+                    }
+                }
+            }
+            LinkTransition::IssuesUpdated => {
+                self.link_health_tx.send_replace(tracker.health.clone());
+            }
+            LinkTransition::NoChange => {}
+        }
+        Ok(())
+    }
+
     pub(crate) fn clock_steps(&self) -> watch::Receiver<Option<ClockStep>> {
         let mut receiver = self.clock_steps_tx.subscribe();
         // A late subscriber must also handle an already-detected discontinuity.
@@ -228,12 +391,32 @@ impl Runtime {
         receiver
     }
 
+    pub(crate) fn link_health(&self) -> watch::Receiver<LinkHealth> {
+        self.link_health_tx.subscribe()
+    }
+
+    #[cfg_attr(not(all(feature = "ubus", unix)), allow(dead_code))]
+    pub(crate) fn current_link_health(&self) -> LinkHealth {
+        self.link_health_tx.borrow().clone()
+    }
+
     pub async fn restore_shaper(&self) -> anyhow::Result<()> {
         let mut failures = Vec::new();
         for direction in [Direction::Download, Direction::Upload] {
             let Some(shaper) = self.shaper(direction) else {
                 continue;
             };
+            if !self
+                .link_health_tx
+                .borrow()
+                .is_interface_healthy(&shaper.interface)
+            {
+                info!(
+                    "Skipping {direction:?} shaper restore while {} is unhealthy",
+                    shaper.interface
+                );
+                continue;
+            }
 
             if let Err(e) = self.set_rate(direction, shaper.base_kbps).await {
                 error!("Unable to restore shaper for {direction:?}: {e:?}");
@@ -250,6 +433,14 @@ impl Runtime {
         previous: &mut Option<(Instant, InterfaceStats)>,
         generation: &mut u16,
     ) {
+        if !self.link_health_tx.borrow().is_healthy() {
+            if previous.take().is_some() {
+                *generation = generation.wrapping_add(1);
+            }
+            self.traffic_tx.send_replace(None);
+            return;
+        }
+
         let stats = match self.platform.read_stats(&self.traffic_interface).await {
             Ok(stats) => stats,
             Err(err) => {
@@ -382,12 +573,142 @@ impl Runtime {
             );
         }
 
-        self.platform
+        if !self
+            .link_health_tx
+            .borrow()
+            .is_interface_healthy(&shaper.interface)
+        {
+            debug!(
+                "Deferring {direction:?} rate update ({rate_kbps:.0} kbps) while {} is unhealthy",
+                shaper.interface
+            );
+            shaper.rate.send_replace(Some(rate_kbps));
+            return Ok(());
+        }
+
+        match self
+            .platform
             .set_rate(&shaper.interface, rate_kbps.round() as u64, self.dry_run)
-            .await?;
+            .await
+        {
+            Ok(()) => {}
+            Err(err) if Platform::is_transient_shaper_error(&err) => {
+                warn!("Skipping {direction:?} rate update: {err}");
+                shaper.rate.send_replace(Some(rate_kbps));
+                return Ok(());
+            }
+            Err(err) => return Err(err.into()),
+        }
         shaper.rate.send_replace(Some(rate_kbps));
         self.metrics.send(Metric::rate(direction, rate_kbps));
 
         Ok(())
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum LinkTransition {
+    Unhealthy {
+        interface: String,
+        issue: InterfaceIssue,
+    },
+    /// One interface cleared its issue while at least one other interface
+    /// remains unhealthy; publish the updated `issues` map without resuming.
+    IssuesUpdated,
+    Recovered {
+        recovery: LinkRecovery,
+    },
+    QdiscReplaced {
+        interface: String,
+    },
+    NoChange,
+}
+
+struct LinkHealthTracker {
+    health: LinkHealth,
+    next_recovery_id: u64,
+    outage_recreated: bool,
+    outage_qdisc_reset: bool,
+}
+
+impl LinkHealthTracker {
+    fn new(initial_issues: BTreeMap<String, InterfaceIssue>) -> Self {
+        let outage_qdisc_reset = initial_issues
+            .values()
+            .any(|issue| matches!(issue, InterfaceIssue::Missing | InterfaceIssue::NoQdisc));
+        Self {
+            health: LinkHealth {
+                issues: initial_issues,
+                last_recovery: None,
+            },
+            next_recovery_id: 0,
+            outage_recreated: false,
+            outage_qdisc_reset,
+        }
+    }
+
+    fn apply(&mut self, update: LinkUpdate) -> LinkTransition {
+        let was_healthy = self.health.is_healthy();
+        self.outage_recreated |= update.recreated;
+        if matches!(
+            update.issue,
+            Some(InterfaceIssue::Missing | InterfaceIssue::NoQdisc)
+        ) || update.qdisc_replaced
+        {
+            self.outage_qdisc_reset = true;
+        }
+
+        if let Some(issue) = update.issue {
+            let prev = self.health.issues.insert(update.interface.clone(), issue);
+            return if prev != Some(issue) {
+                LinkTransition::Unhealthy {
+                    interface: update.interface,
+                    issue,
+                }
+            } else {
+                LinkTransition::NoChange
+            };
+        }
+
+        let removed = self.health.issues.remove(&update.interface).is_some();
+        if !self.health.is_healthy() {
+            return if removed {
+                LinkTransition::IssuesUpdated
+            } else {
+                LinkTransition::NoChange
+            };
+        }
+
+        if !was_healthy {
+            self.next_recovery_id += 1;
+            let recovery = LinkRecovery {
+                id: self.next_recovery_id,
+                recreated: std::mem::take(&mut self.outage_recreated),
+                qdisc_reset: std::mem::take(&mut self.outage_qdisc_reset),
+            };
+            self.health.last_recovery = Some(recovery);
+            return LinkTransition::Recovered { recovery };
+        }
+
+        let recreated = std::mem::take(&mut self.outage_recreated);
+        let qdisc_reset = std::mem::take(&mut self.outage_qdisc_reset);
+        if recreated {
+            self.next_recovery_id += 1;
+            let recovery = LinkRecovery {
+                id: self.next_recovery_id,
+                recreated: true,
+                qdisc_reset: qdisc_reset || update.qdisc_replaced,
+            };
+            self.health.last_recovery = Some(recovery);
+            return LinkTransition::Recovered { recovery };
+        }
+
+        if update.qdisc_replaced {
+            return LinkTransition::QdiscReplaced {
+                interface: update.interface,
+            };
+        }
+
+        LinkTransition::NoChange
     }
 }

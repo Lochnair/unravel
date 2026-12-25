@@ -30,6 +30,8 @@ const RECENT_HALF_LIFE_SECS: f64 = 0.4;
 const STALE_AFTER: Duration = Duration::from_secs(30);
 // Let queues drain before rebuilding all baselines after a local clock step.
 const MEASUREMENT_SETTLE_TIME: Duration = Duration::from_secs(5);
+// Give probes a short window to return after link recovery before evaluating deltas.
+const LINK_RECOVERY_SETTLE_TIME: Duration = Duration::from_secs(2);
 
 // With save_history set, the recorded safe rates are saved in the law's store
 // so a service restart does not throw them away.
@@ -357,10 +359,41 @@ impl Law for SqmaLaw {
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         let mut initialized = false;
+        let initial_health = ctx.link_health.borrow().clone();
+        let mut paused = !initial_health.is_healthy();
+        let mut last_recovery_id = initial_health.last_recovery.map_or(0, |r| r.id);
 
         loop {
             tokio::select! {
                 biased;
+                changed = ctx.link_health.changed() => {
+                    changed.context("Link-health channel closed")?;
+                    let health = ctx.link_health.borrow_and_update().clone();
+                    if !health.is_healthy() {
+                        if !paused {
+                            paused = true;
+                            info!("SQMA pausing while link is unhealthy");
+                        }
+                    } else {
+                        let recovery = health
+                            .last_recovery
+                            .filter(|recovery| recovery.id > last_recovery_id);
+                        if let Some(recovery) = recovery {
+                            last_recovery_id = recovery.id;
+                        }
+                        if paused || recovery.is_some() {
+                            paused = false;
+                            self.warned_no_deltas = false;
+                            let settle = Instant::now() + LINK_RECOVERY_SETTLE_TIME;
+                            self.measurements_after = Some(
+                                self.measurements_after
+                                    .map_or(settle, |existing| existing.max(settle)),
+                            );
+                            info!("SQMA resuming after link recovery");
+                        }
+                    }
+                }
+
                 changed = ctx.clock_steps.changed() => {
                     changed.context("Clock-step channel closed")?;
                     let step = *ctx.clock_steps.borrow_and_update();
@@ -372,7 +405,7 @@ impl Law for SqmaLaw {
                 }
 
                 _ = ticker.tick() => {
-                    if self.measurements_after.is_some_and(|until| Instant::now() < until) {
+                    if paused || self.measurements_after.is_some_and(|until| Instant::now() < until) {
                         continue;
                     }
                     if !initialized {
@@ -389,7 +422,11 @@ impl Law for SqmaLaw {
 
                 event = ctx.measurements.recv() => {
                     match event {
-                        Ok(event) => self.observe(event, &ctx)?,
+                        Ok(event) => {
+                            if !paused {
+                                self.observe(event, &ctx)?;
+                            }
+                        }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(count)) => {
                             warn!("Control law missed {count} measurement events");
                             ctx.metrics.send(Metric::event("measurement_lag", "control_law", None));

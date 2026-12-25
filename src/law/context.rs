@@ -8,7 +8,7 @@ use super::LawStore;
 use crate::{
     measurement::{model::MeasurementEvent, plan::AppliedState},
     metrics::MetricsSender,
-    runtime::{Direction, Runtime, Shaper, TrafficRates},
+    runtime::{Direction, LinkHealth, Runtime, Shaper, TrafficRates},
     time::ClockStep,
 };
 use tokio::sync::{broadcast, watch};
@@ -23,6 +23,9 @@ pub struct LawContext {
     /// then acknowledge with `borrow_and_update()`. Updates may coalesce: this
     /// is an invalidation signal, not a log of corrections to sum together.
     pub clock_steps: watch::Receiver<Option<ClockStep>>,
+    /// Monitored interface and qdisc health. Consumers should seed their initial
+    /// paused state from `borrow()` before entering their select loop.
+    pub link_health: watch::Receiver<LinkHealth>,
     num_reflectors: usize,
     store: LawStore,
 }
@@ -39,6 +42,7 @@ impl LawContext {
     ) -> Self {
         Self {
             clock_steps: runtime.clock_steps(),
+            link_health: runtime.link_health(),
             measurements,
             metrics,
             runtime,
