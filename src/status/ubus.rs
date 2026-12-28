@@ -64,7 +64,15 @@ impl From<StatusSnapshot> for Table {
             .with("law", snapshot.law)
             .with("dry_run", snapshot.dry_run)
             .with("uptime", snapshot.uptime)
+            .with("healthy", snapshot.healthy)
             .with("reflectors", snapshot.reflectors);
+        if !snapshot.link_issues.is_empty() {
+            let mut issues = Table::new();
+            for (interface, issue) in snapshot.link_issues {
+                issues.push(interface, issue);
+            }
+            table.push("link_issues", issues);
+        }
         if let Some(download) = snapshot.download {
             table.push("download", Table::from(download));
         }

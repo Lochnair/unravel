@@ -139,6 +139,18 @@ impl ProbeScheduler {
         }
     }
 
+    /// Discards pending probe opportunities and aligns all calendars to the
+    /// next slot after `now` (e.g., when resuming after a link outage).
+    pub fn reset(&mut self, now: Instant) {
+        for calendar in self.targets.values_mut() {
+            calendar.withdraw();
+            calendar.next = calendar.schedule.next_probe_at(self.epoch, now);
+            if let Some(last) = calendar.last_committed {
+                calendar.skip_before(last + calendar.schedule.period / 2);
+            }
+        }
+    }
+
     /// Returns targets whose uncommitted protocol preparation must be discarded.
     /// The engine validates the complete plan before calling this method.
     pub fn reconcile(

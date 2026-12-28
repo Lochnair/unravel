@@ -30,6 +30,8 @@ const RECENT_HALF_LIFE_SECS: f64 = 0.4;
 const STALE_AFTER: Duration = Duration::from_secs(30);
 // Let queues drain before rebuilding all baselines after a local clock step.
 const MEASUREMENT_SETTLE_TIME: Duration = Duration::from_secs(5);
+// Give probes a short window to return after link recovery before evaluating deltas.
+const LINK_RECOVERY_SETTLE_TIME: Duration = Duration::from_secs(2);
 
 // With save_history set, the recorded safe rates are saved in the law's store
 // so a service restart does not throw them away.
@@ -314,6 +316,8 @@ pub(crate) struct SqmaLaw {
     reflectors: HashMap<MeasurementTarget, ReflectorState>,
     /// Also retained after settling to exclude late replies to older probes.
     measurements_after: Option<Instant>,
+    /// Delays evaluation after link recovery without discarding post-recovery replies.
+    evaluate_after: Option<Instant>,
 
     download: Option<RateState>,
     upload: Option<RateState>,
@@ -357,22 +361,59 @@ impl Law for SqmaLaw {
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         let mut initialized = false;
+        let initial_health = ctx.link_health.borrow().clone();
+        let mut paused = !initial_health.is_healthy();
+        let mut last_recovery_id = initial_health.last_recovery.map_or(0, |r| r.id);
 
         loop {
             tokio::select! {
                 biased;
+                changed = ctx.link_health.changed() => {
+                    changed.context("Link-health channel closed")?;
+                    let health = ctx.link_health.borrow_and_update().clone();
+                    if !health.is_healthy() {
+                        if !paused {
+                            paused = true;
+                            info!("SQMA pausing while link is unhealthy");
+                        }
+                    } else {
+                        let recovery = health
+                            .last_recovery
+                            .filter(|recovery| recovery.id > last_recovery_id);
+                        if let Some(recovery) = recovery {
+                            last_recovery_id = recovery.id;
+                        }
+                        if paused || recovery.is_some() {
+                            paused = false;
+                            self.warned_no_deltas = false;
+                            let grace = LINK_RECOVERY_SETTLE_TIME
+                                .max(Duration::from_secs_f64(self.settings.tick_interval * 2.0));
+                            let settle = Instant::now() + grace;
+                            self.evaluate_after = Some(
+                                self.evaluate_after
+                                    .map_or(settle, |existing| existing.max(settle)),
+                            );
+                            info!("SQMA resuming after link recovery");
+                        }
+                    }
+                }
+
                 changed = ctx.clock_steps.changed() => {
                     changed.context("Clock-step channel closed")?;
                     let step = *ctx.clock_steps.borrow_and_update();
                     if let Some(step) = step {
                         warn!("SQMA resetting after local clock step of {:.3}s detected {:?} ago",
                             step.delta_secs, step.detected_at.elapsed());
-                        self.recover_after_clock_step(&ctx).await?;
+                        self.recover_after_clock_step(&ctx, paused).await?;
                     }
                 }
 
                 _ = ticker.tick() => {
-                    if self.measurements_after.is_some_and(|until| Instant::now() < until) {
+                    let now = Instant::now();
+                    if paused
+                        || self.measurements_after.is_some_and(|until| now < until)
+                        || self.evaluate_after.is_some_and(|until| now < until)
+                    {
                         continue;
                     }
                     if !initialized {
@@ -389,7 +430,11 @@ impl Law for SqmaLaw {
 
                 event = ctx.measurements.recv() => {
                     match event {
-                        Ok(event) => self.observe(event, &ctx)?,
+                        Ok(event) => {
+                            if !paused {
+                                self.observe(event, &ctx)?;
+                            }
+                        }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(count)) => {
                             warn!("Control law missed {count} measurement events");
                             ctx.metrics.send(Metric::event("measurement_lag", "control_law", None));
@@ -417,6 +462,7 @@ impl SqmaLaw {
             settings,
             reflectors: HashMap::new(),
             measurements_after: None,
+            evaluate_after: None,
             download: None,
             upload: None,
             fast_factor: (0.5_f64.ln() / (RECENT_HALF_LIFE_SECS / tick)).exp(),
@@ -497,16 +543,22 @@ impl SqmaLaw {
         }
     }
 
-    async fn recover_after_clock_step(&mut self, ctx: &LawContext) -> anyhow::Result<()> {
+    async fn recover_after_clock_step(
+        &mut self,
+        ctx: &LawContext,
+        paused: bool,
+    ) -> anyhow::Result<()> {
         self.reflectors.clear();
-        for (direction, state) in [
-            (Direction::Download, self.download.as_mut()),
-            (Direction::Upload, self.upload.as_mut()),
-        ] {
-            if let Some(shaper) = ctx.shaper(direction) {
-                ctx.set_rate(direction, shaper.min_kbps).await?;
-                if let Some(state) = state {
-                    state.current_kbps = shaper.min_kbps;
+        if !paused {
+            for (direction, state) in [
+                (Direction::Download, self.download.as_mut()),
+                (Direction::Upload, self.upload.as_mut()),
+            ] {
+                if let Some(shaper) = ctx.shaper(direction) {
+                    ctx.set_rate(direction, shaper.min_kbps).await?;
+                    if let Some(state) = state {
+                        state.current_kbps = shaper.min_kbps;
+                    }
                 }
             }
         }

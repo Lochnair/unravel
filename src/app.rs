@@ -110,15 +110,14 @@ impl App {
             info!("*** MONITORING MODE ACTIVE — qdisc rates will NOT be changed ***");
         }
 
-        let platform = Arc::new(Platform::default());
-        for interface in [
-            settings.network.download_interface(),
-            settings.network.upload_interface(),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            platform.validate_shaper(interface).await?;
+        let platform = Arc::new(Platform::new(&settings.network));
+        for (direction, interface) in [
+            (Direction::Download, settings.network.download_interface()),
+            (Direction::Upload, settings.network.upload_interface()),
+        ] {
+            if interface.is_some() {
+                platform.validate_shaper(direction).await?;
+            }
         }
 
         let folder = Path::new(settings.output.folder.trim()).join(instance);
@@ -175,6 +174,7 @@ impl App {
             measurement_tx,
             stop_rx,
             runtime.clock_steps(),
+            runtime.link_health(),
             metrics.clone(),
         )?;
 
@@ -204,6 +204,7 @@ impl App {
             plan_tx,
             applied_rx,
             manager_measurements,
+            runtime.link_health(),
             metrics.clone(),
         )?;
 

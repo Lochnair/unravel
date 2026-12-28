@@ -60,4 +60,7 @@ function law:on_timer(now, ctx) end
 -- Optional. The local clock jumped.
 function law:on_clock_step(ctx) end
 
+-- Optional. Link health changed: event = { healthy = bool }.
+function law:on_link_change(event, ctx) end
+
 return law

@@ -13,7 +13,7 @@ mod rpc;
 mod ubus;
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     future::Future,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -98,6 +98,9 @@ pub(super) struct StatusSnapshot {
     pub(super) law: &'static str,
     pub(super) dry_run: bool,
     pub(super) uptime: i64,
+    pub(super) healthy: bool,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) link_issues: BTreeMap<String, &'static str>,
     pub(super) reflectors: i32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) download: Option<DirectionStatus>,
@@ -280,6 +283,7 @@ impl State {
 
     fn status(&self) -> StatusSnapshot {
         let traffic = self.runtime.traffic();
+        let health = self.runtime.current_link_health();
         let reflectors = self.applied.borrow().active_targets().len();
         let direction_status = |direction| {
             let shaper = self.runtime.shaper(direction)?;
@@ -299,12 +303,20 @@ impl State {
                 delay_threshold_us: delay.and_then(|d| d.threshold_ms.map(us)),
             })
         };
+        let healthy = health.is_healthy();
+        let link_issues = health
+            .issues
+            .into_iter()
+            .map(|(interface, issue)| (interface, issue.as_str()))
+            .collect();
         StatusSnapshot {
             version: VERSION,
             instance: self.instance.clone(),
             law: self.law,
             dry_run: self.dry_run,
             uptime: i64::try_from(self.started.elapsed().as_secs()).unwrap_or(i64::MAX),
+            healthy,
+            link_issues,
             reflectors: i32::try_from(reflectors).unwrap_or(i32::MAX),
             download: direction_status(Direction::Download),
             upload: direction_status(Direction::Upload),
