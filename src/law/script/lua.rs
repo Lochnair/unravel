@@ -224,6 +224,7 @@ impl Backend for LuaBackend {
                     t.set("healthy", *healthy)?;
                     function.call::<()>((law, t, ctx))
                 }
+                Event::ShaperChange => function.call::<()>((law, ctx)),
             }
         })?;
         Ok(())

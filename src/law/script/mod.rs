@@ -58,6 +58,7 @@ pub(super) enum Event {
     Timer(f64),
     ClockStep,
     LinkChange { healthy: bool },
+    ShaperChange,
 }
 
 impl Event {
@@ -69,6 +70,7 @@ impl Event {
             Event::Timer(_) => "on_timer",
             Event::ClockStep => "on_clock_step",
             Event::LinkChange { .. } => "on_link_change",
+            Event::ShaperChange => "on_shaper_change",
         }
     }
 }
@@ -80,6 +82,7 @@ pub(super) const OPTIONAL_HOOKS: &[&str] = &[
     "on_timer",
     "on_clock_step",
     "on_link_change",
+    "on_shaper_change",
 ];
 
 pub(super) struct Measurement {
@@ -149,7 +152,10 @@ impl ScriptCtx<'_> {
     /// `None` without a shaper for `direction` or where it can't be read.
     pub fn wire_packet_bytes(&self, direction: &str) -> anyhow::Result<Option<u32>> {
         let direction = parse_direction(direction)?;
-        Ok(self.law.shaper(direction).and_then(|s| s.wire_packet_bytes))
+        Ok(self
+            .law
+            .shaper(direction)
+            .and_then(|s| s.wire_packet_bytes()))
     }
 
     pub fn num_reflectors(&self) -> usize {
@@ -367,6 +373,12 @@ impl Law for ScriptLaw {
                             self.call(&ctx, Event::LinkChange { healthy: true })?;
                         }
                     }
+                }
+
+                changed = ctx.shaper_changes.changed() => {
+                    changed.context("Shaper-change channel closed")?;
+                    ctx.shaper_changes.borrow_and_update();
+                    self.call(&ctx, Event::ShaperChange)?;
                 }
 
                 changed = ctx.clock_steps.changed() => {

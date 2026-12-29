@@ -44,9 +44,9 @@ pub(crate) struct Shaper {
     pub(crate) min_kbps: f64,
     pub(crate) max_kbps: Option<f64>,
     /// The largest packet on the wire, read from the interface and its CAKE
-    /// qdisc at startup. `None` where the platform can't tell.
-    #[cfg_attr(not(feature = "lua"), allow(dead_code))]
-    pub(crate) wire_packet_bytes: Option<u32>,
+    /// qdisc at startup and refreshed on link recovery or shaper replacement.
+    /// `None` where the platform can't tell.
+    wire_packet_bytes: watch::Sender<Option<u32>>,
     /// The last rate set, simulated in dry run.
     rate: watch::Sender<Option<f64>>,
     /// The law's delay reports.
@@ -84,22 +84,29 @@ impl Shaper {
         min_kbps: f64,
         max_kbps: Option<f64>,
     ) -> Self {
-        let wire_packet_bytes = platform
-            .wire_packet_bytes(direction)
-            .await
-            .unwrap_or_else(|error| {
-                warn!("Couldn't read the wire packet size of {interface}: {error}");
-                None
-            });
+        let wire_packet_bytes =
+            platform
+                .wire_packet_bytes(direction)
+                .await
+                .unwrap_or_else(|error| {
+                    warn!("Couldn't read the wire packet size of {interface}: {error}");
+                    None
+                });
         Self {
             interface: interface.to_owned(),
             base_kbps,
             min_kbps,
             max_kbps,
-            wire_packet_bytes,
+            wire_packet_bytes: watch::channel(wire_packet_bytes).0,
             rate: watch::channel(None).0,
             delay: watch::channel(DelayReports::default()).0,
         }
+    }
+
+    /// The largest packet on the wire, if the platform could read it.
+    #[cfg_attr(not(feature = "lua"), allow(dead_code))]
+    pub(crate) fn wire_packet_bytes(&self) -> Option<u32> {
+        *self.wire_packet_bytes.borrow()
     }
 
     #[cfg_attr(
@@ -164,12 +171,16 @@ impl LinkHealth {
 pub struct Runtime {
     platform: Arc<Platform>,
     link_monitor: Mutex<Option<<Platform as PlatformOps>::LinkMonitor>>,
+    /// Serializes shaper rate updates with link health transitions so recovery
+    /// or qdisc replacement cannot overwrite a concurrent rate update.
+    shaper_lock: Mutex<()>,
 
     traffic_interface: String,
     sample_interval: Duration,
     traffic_tx: watch::Sender<Option<TrafficRates>>,
     clock_steps_tx: watch::Sender<Option<ClockStep>>,
     link_health_tx: watch::Sender<LinkHealth>,
+    shaper_changes_tx: watch::Sender<u64>,
 
     download: Option<Shaper>,
     upload: Option<Shaper>,
@@ -209,11 +220,13 @@ impl Runtime {
         .0;
         Ok(Runtime {
             link_monitor: Mutex::new(Some(monitor)),
+            shaper_lock: Mutex::new(()),
             traffic_interface,
             sample_interval,
             traffic_tx,
             clock_steps_tx: watch::channel(None).0,
             link_health_tx,
+            shaper_changes_tx: watch::channel(0).0,
             download: match settings.network.download_interface() {
                 Some(interface) => Some(
                     Shaper::new(
@@ -325,7 +338,10 @@ impl Runtime {
                     *generation = generation.wrapping_add(1);
                 }
                 self.traffic_tx.send_replace(None);
-                self.link_health_tx.send_replace(tracker.health.clone());
+                {
+                    let _shaper_guard = self.shaper_lock.lock().await;
+                    self.link_health_tx.send_replace(tracker.health.clone());
+                }
                 warn!(
                     "Interface {interface} unhealthy ({issue}); pausing shaping and measurements"
                 );
@@ -340,11 +356,17 @@ impl Runtime {
                 }
                 self.traffic_tx.send_replace(None);
                 info!("All monitored interfaces healthy; resuming");
-                if !self.dry_run {
+                {
+                    let _shaper_guard = self.shaper_lock.lock().await;
+                    let mut wire_changed = false;
                     for direction in [Direction::Download, Direction::Upload] {
                         let Some(shaper) = self.shaper(direction) else {
                             continue;
                         };
+                        wire_changed |= self.refresh_wire_packet_bytes(direction, shaper).await;
+                        if self.dry_run {
+                            continue;
+                        }
                         let Some(rate) = shaper.rate_kbps() else {
                             continue;
                         };
@@ -355,29 +377,42 @@ impl Runtime {
                         }
                         self.apply_platform_rate(direction, shaper, rate).await?;
                     }
+                    self.link_health_tx.send_replace(tracker.health.clone());
+                    if recovery.shaper_reset || recovery.recreated || wire_changed {
+                        self.shaper_changes_tx
+                            .send_modify(|revision| *revision = revision.wrapping_add(1));
+                    }
                 }
-                self.link_health_tx.send_replace(tracker.health.clone());
                 self.metrics.send(Metric::event("link_recovered", "", None));
             }
             LinkTransition::ShaperReplaced { interface } => {
                 warn!("Shaper on {interface} was replaced");
                 self.metrics
                     .send(Metric::event("shaper_replaced", "", None).tag("interface", &interface));
-                if !self.dry_run {
-                    for direction in [Direction::Download, Direction::Upload] {
-                        let Some(shaper) = self.shaper(direction) else {
-                            continue;
-                        };
-                        if shaper.interface != interface {
-                            continue;
-                        }
-                        if let Some(rate) = shaper.rate_kbps() {
-                            info!(
-                                "Re-applying {direction:?} shaper rate on replaced shaper: {rate:.0} kbps"
-                            );
-                            self.set_rate(direction, rate).await?;
-                        }
+                let _shaper_guard = self.shaper_lock.lock().await;
+                let mut matched = false;
+                for direction in [Direction::Download, Direction::Upload] {
+                    let Some(shaper) = self.shaper(direction) else {
+                        continue;
+                    };
+                    if shaper.interface != interface {
+                        continue;
                     }
+                    matched = true;
+                    self.refresh_wire_packet_bytes(direction, shaper).await;
+                    if self.dry_run {
+                        continue;
+                    }
+                    if let Some(rate) = shaper.rate_kbps() {
+                        info!(
+                            "Re-applying {direction:?} shaper rate on replaced shaper: {rate:.0} kbps"
+                        );
+                        self.apply_platform_rate(direction, shaper, rate).await?;
+                    }
+                }
+                if matched {
+                    self.shaper_changes_tx
+                        .send_modify(|revision| *revision = revision.wrapping_add(1));
                 }
             }
             LinkTransition::IssuesUpdated => {
@@ -399,6 +434,15 @@ impl Runtime {
 
     pub(crate) fn link_health(&self) -> watch::Receiver<LinkHealth> {
         self.link_health_tx.subscribe()
+    }
+
+    #[cfg_attr(not(feature = "lua"), allow(dead_code))]
+    pub(crate) fn shaper_changes(&self) -> watch::Receiver<u64> {
+        let mut receiver = self.shaper_changes_tx.subscribe();
+        if *receiver.borrow() > 0 {
+            receiver.mark_changed();
+        }
+        receiver
     }
 
     #[cfg_attr(
@@ -590,13 +634,40 @@ impl Runtime {
             );
         }
 
+        let _shaper_guard = self.shaper_lock.lock().await;
+
         if !self.link_health_tx.borrow().is_healthy() {
-            debug!("Deferring {direction:?} rate update ({rate_kbps:.0} kbps) while link is unhealthy");
+            debug!(
+                "Deferring {direction:?} rate update ({rate_kbps:.0} kbps) while link is unhealthy"
+            );
             shaper.rate.send_replace(Some(rate_kbps));
             return Ok(());
         }
 
         self.apply_platform_rate(direction, shaper, rate_kbps).await
+    }
+
+    async fn refresh_wire_packet_bytes(&self, direction: Direction, shaper: &Shaper) -> bool {
+        match self.platform.wire_packet_bytes(direction).await {
+            Ok(bytes) => {
+                let previous = shaper.wire_packet_bytes.send_replace(bytes);
+                if previous != bytes {
+                    debug!(
+                        "Refreshed {direction:?} wire packet size on {}: {previous:?} -> {bytes:?}",
+                        shaper.interface
+                    );
+                    return true;
+                }
+                false
+            }
+            Err(error) => {
+                warn!(
+                    "Couldn't refresh the wire packet size of {}: {error}",
+                    shaper.interface
+                );
+                false
+            }
+        }
     }
 
     async fn apply_platform_rate(

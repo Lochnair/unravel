@@ -26,6 +26,10 @@ pub struct LawContext {
     /// Monitored interface and shaper health. Consumers should seed their initial
     /// paused state from `borrow()` before entering their select loop.
     pub link_health: watch::Receiver<LinkHealth>,
+    /// Coalescing invalidation signal incremented whenever a shaper is replaced,
+    /// reset, or its detected parameters (such as wire packet size) change.
+    #[cfg_attr(not(feature = "lua"), allow(dead_code))]
+    pub shaper_changes: watch::Receiver<u64>,
     num_reflectors: usize,
     store: LawStore,
 }
@@ -43,6 +47,7 @@ impl LawContext {
         Self {
             clock_steps: runtime.clock_steps(),
             link_health: runtime.link_health(),
+            shaper_changes: runtime.shaper_changes(),
             measurements,
             metrics,
             runtime,

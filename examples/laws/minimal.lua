@@ -63,4 +63,7 @@ function law:on_clock_step(ctx) end
 -- Optional. Link health changed: event = { healthy = bool }.
 function law:on_link_change(event, ctx) end
 
+-- Optional. A shaper was replaced or its detected parameters changed.
+function law:on_shaper_change(ctx) end
+
 return law
