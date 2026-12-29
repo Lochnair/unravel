@@ -100,7 +100,7 @@ pub(crate) trait PlatformOps: Sized {
 #[cfg_attr(target_os = "macos", path = "macos.rs")]
 mod imp;
 
-pub(crate) use imp::{Platform, warn_platform_limitations};
+pub(crate) use imp::{Platform, validate_settings, warn_platform_limitations};
 
 #[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "macos")))]
 compile_error!("unRAVEL supports only Linux, FreeBSD, and macOS");

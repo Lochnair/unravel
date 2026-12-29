@@ -746,4 +746,13 @@ fn wire_bytes(mtu: u32, framing: u32, overhead: i32) -> u32 {
     u32::try_from(len).unwrap_or(u32::MAX)
 }
 
+pub(crate) fn validate_settings(settings: &crate::settings::Settings, report: &mut garde::Report) {
+    if settings.network.measurement_fib.is_some() {
+        report.append(
+            garde::Path::new("network").join("measurement_fib"),
+            garde::Error::new("only supported on FreeBSD"),
+        );
+    }
+}
+
 pub(crate) fn warn_platform_limitations() {}

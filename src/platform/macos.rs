@@ -256,6 +256,27 @@ fn parse_route_messages(
     })
 }
 
+pub(crate) fn validate_settings(settings: &crate::settings::Settings, report: &mut garde::Report) {
+    if settings.network.measurement_bind_device.is_some() {
+        report.append(
+            garde::Path::new("network").join("measurement_bind_device"),
+            garde::Error::new("only supported on Linux"),
+        );
+    }
+    if settings.network.measurement_mark.is_some() {
+        report.append(
+            garde::Path::new("network").join("measurement_mark"),
+            garde::Error::new("only supported on Linux"),
+        );
+    }
+    if settings.network.measurement_fib.is_some() {
+        report.append(
+            garde::Path::new("network").join("measurement_fib"),
+            garde::Error::new("only supported on FreeBSD"),
+        );
+    }
+}
+
 pub(crate) fn warn_platform_limitations() {
     warn!(
         "Traffic control is unavailable on macOS; requested rate changes will be calculated but not applied."
