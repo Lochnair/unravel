@@ -10,6 +10,7 @@ use std::{
     os::unix::fs::{FileTypeExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 use anyhow::Context;
@@ -20,7 +21,7 @@ use jsonrpsee::{
     },
 };
 use log::{debug, info, warn};
-use tokio::{net::UnixListener, task::JoinSet};
+use tokio::{net::UnixListener, sync::Semaphore, task::JoinSet, time};
 
 use super::{Method, State};
 
@@ -28,6 +29,7 @@ const MAX_CONNECTIONS: u32 = 32;
 const MAX_REQUEST_BYTES: u32 = 64 * 1024;
 const MAX_RESPONSE_BYTES: u32 = 4 * 1024 * 1024;
 const MAX_BATCH_ITEMS: u32 = 32;
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
 const SOCKET_MODE: u32 = 0o660;
 
 pub(super) struct RpcServer {
@@ -79,19 +81,37 @@ impl RpcServer {
             .set_batch_request_config(BatchRequestConfig::Limit(MAX_BATCH_ITEMS))
             .build();
         let svc_builder = Server::builder().set_config(config).to_service_builder();
+        let connection_limit = Arc::new(Semaphore::new(MAX_CONNECTIONS as usize));
         let mut connections = JoinSet::new();
 
         loop {
             while connections.try_join_next().is_some() {}
-            let (sock, _) = listener
-                .accept()
-                .await
-                .context("Accepting status RPC connection")?;
+            let Ok(permit) = Arc::clone(&connection_limit).acquire_owned().await else {
+                unreachable!("connection_limit semaphore is never closed");
+            };
+            let (sock, _) = match listener.accept().await {
+                Ok(accepted) => accepted,
+                Err(error) => {
+                    drop(permit);
+                    match error.kind() {
+                        ErrorKind::Interrupted => {}
+                        ErrorKind::ConnectionAborted => {
+                            debug!("Status RPC connection aborted before accept: {error}");
+                        }
+                        _ => {
+                            warn!("Failed to accept status RPC connection: {error}");
+                            time::sleep(ACCEPT_ERROR_BACKOFF).await;
+                        }
+                    }
+                    continue;
+                }
+            };
             let svc = svc_builder
                 .clone()
                 .build(methods.clone(), stop_handle.clone());
             let stopped = stop_handle.clone().shutdown();
             connections.spawn(async move {
+                let _permit = permit;
                 if let Err(error) = serve_with_graceful_shutdown(sock, svc, stopped).await {
                     debug!("Status RPC connection closed with error: {error}");
                 }
@@ -126,16 +146,16 @@ fn bind_unix_socket(path: &Path) -> anyhow::Result<UnixListener> {
             );
             match std::os::unix::net::UnixStream::connect(path) {
                 Ok(_) => anyhow::bail!("Status socket {} is already in use", path.display()),
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        ErrorKind::ConnectionRefused | ErrorKind::NotFound
-                    ) =>
-                {
-                    fs::remove_file(path).with_context(|| {
-                        format!("Removing stale status socket {}", path.display())
-                    })?;
+                Err(error) if error.kind() == ErrorKind::ConnectionRefused => {
+                    if let Err(remove_err) = fs::remove_file(path)
+                        && remove_err.kind() != ErrorKind::NotFound
+                    {
+                        return Err(remove_err).with_context(|| {
+                            format!("Removing stale status socket {}", path.display())
+                        });
+                    }
                 }
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
                 Err(error) => {
                     return Err(error).with_context(|| {
                         format!("Probing existing status socket {}", path.display())
