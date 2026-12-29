@@ -60,7 +60,10 @@ pub(crate) struct DelaySignal {
 /// let a reader that looks only now and then average all the reports since it
 /// last looked, not just the ones it happened to see.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-#[cfg_attr(not(all(feature = "ubus", unix)), allow(dead_code))]
+#[cfg_attr(
+    not(all(any(feature = "ubus", feature = "jsonrpc"), unix)),
+    allow(dead_code)
+)]
 pub(crate) struct DelayReports {
     pub(crate) latest: Option<DelaySignal>,
     pub(crate) total_ms: f64,
@@ -94,19 +97,28 @@ impl Shaper {
         }
     }
 
-    #[cfg_attr(not(all(feature = "ubus", unix)), allow(dead_code))]
+    #[cfg_attr(
+        not(all(any(feature = "ubus", feature = "jsonrpc"), unix)),
+        allow(dead_code)
+    )]
     pub(crate) fn interface(&self) -> &str {
         &self.interface
     }
 
     /// The rate last set, simulated in dry run, if any has been.
-    #[cfg_attr(not(all(feature = "ubus", unix)), allow(dead_code))]
+    #[cfg_attr(
+        not(all(any(feature = "ubus", feature = "jsonrpc"), unix)),
+        allow(dead_code)
+    )]
     pub(crate) fn rate_kbps(&self) -> Option<f64> {
         *self.rate.borrow()
     }
 
     /// The law's delay reports so far.
-    #[cfg_attr(not(all(feature = "ubus", unix)), allow(dead_code))]
+    #[cfg_attr(
+        not(all(any(feature = "ubus", feature = "jsonrpc"), unix)),
+        allow(dead_code)
+    )]
     pub(crate) fn delay(&self) -> DelayReports {
         *self.delay.borrow()
     }
@@ -304,13 +316,19 @@ impl Runtime {
     }
 
     /// The latest traffic sample, if the last one succeeded.
-    #[cfg_attr(not(all(feature = "ubus", unix)), allow(dead_code))]
+    #[cfg_attr(
+        not(all(any(feature = "ubus", feature = "jsonrpc"), unix)),
+        allow(dead_code)
+    )]
     pub(crate) fn traffic(&self) -> Option<TrafficRates> {
         *self.traffic_tx.borrow()
     }
 
     /// Every traffic sample, `None` after a failed one.
-    #[cfg_attr(not(all(feature = "ubus", unix)), allow(dead_code))]
+    #[cfg_attr(
+        not(all(any(feature = "ubus", feature = "jsonrpc"), unix)),
+        allow(dead_code)
+    )]
     pub(crate) fn traffic_updates(&self) -> watch::Receiver<Option<TrafficRates>> {
         self.traffic_tx.subscribe()
     }

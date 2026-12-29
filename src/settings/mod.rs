@@ -74,6 +74,10 @@ pub(crate) struct Settings {
     #[serde(default)]
     #[garde(dive)]
     pub(crate) observability: ObservabilitySettings,
+
+    #[serde(default)]
+    #[garde(dive)]
+    pub(crate) status: StatusSettings,
 }
 
 /// `name` picks the law; each law reads its own table. SQMA's table is
@@ -313,6 +317,44 @@ impl Default for ObservabilitySettings {
             export_events: true,
             host_tag: default_host_tag(),
         }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, garde::Validate, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub(crate) struct StatusSettings {
+    /// Enable the Unix domain socket JSON-RPC status server.
+    pub(crate) enabled: bool,
+    /// Override the Unix socket path. Defaults to `/run/unravel/<instance>.sock`
+    /// on Linux, `/var/run/unravel/<instance>.sock` on FreeBSD, and
+    /// `/tmp/unravel/<instance>.sock` on macOS.
+    #[garde(inner(custom(rules::nonblank)))]
+    pub(crate) socket: Option<String>,
+}
+
+impl Default for StatusSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            socket: None,
+        }
+    }
+}
+
+impl StatusSettings {
+    #[cfg(all(feature = "jsonrpc", unix))]
+    pub(crate) fn socket_path(&self, instance: &str) -> std::path::PathBuf {
+        if let Some(path) = &self.socket {
+            return std::path::PathBuf::from(path.trim());
+        }
+        #[cfg(target_os = "linux")]
+        let dir = "/run/unravel";
+        #[cfg(target_os = "freebsd")]
+        let dir = "/var/run/unravel";
+        #[cfg(target_os = "macos")]
+        let dir = "/tmp/unravel";
+        Path::new(dir).join(format!("{instance}.sock"))
     }
 }
 

@@ -18,7 +18,7 @@ mod platform;
 mod reflector_manager;
 mod runtime;
 mod settings;
-#[cfg(all(feature = "ubus", unix))]
+#[cfg(all(any(feature = "ubus", feature = "jsonrpc"), unix))]
 mod status;
 mod time;
 

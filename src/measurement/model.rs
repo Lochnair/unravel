@@ -41,7 +41,7 @@ impl MeasurementTarget {
     /// The IP, or `ip:port` for IRTT, where one IP can serve several
     /// endpoints. With the protocol it identifies the target.
     #[cfg_attr(
-        not(any(feature = "lua", all(feature = "ubus", unix))),
+        not(any(feature = "lua", all(any(feature = "ubus", feature = "jsonrpc"), unix))),
         allow(dead_code)
     )]
     pub fn name(&self) -> String {

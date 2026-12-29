@@ -47,11 +47,13 @@ netlink-bindings = { version = "0.4.0", features = ["rt-link", "tc"] }
 netlink-socket2 = { version = "0.4.0", features = ["tokio"] }
 
 [target.'cfg(unix)'.dependencies]
+jsonrpsee = { version = "0.26", default-features = false, features = ["server"], optional = true }
 tokio-ubus = { git = "https://github.com/Lochnair/tokio-ubus", rev = "cc6faef809a92fd80a76d0d6897773811b61e4a2", optional = true }
 
 [features]
-default = ["irtt", "lua-vendored", "toml", "ubus"]
+default = ["irtt", "jsonrpc", "lua-vendored", "toml", "ubus"]
 irtt = ["dep:irtt-client"]
+jsonrpc = ["dep:jsonrpsee"]
 lua = ["dep:mlua"]
 lua-vendored = ["lua", "mlua/vendored"]
 toml = ["dep:toml"]
