@@ -51,6 +51,9 @@ pub(crate) struct LinkUpdate {
     pub(crate) recreated: bool,
     /// True when the configured shaper was replaced in-place.
     pub(crate) shaper_replaced: bool,
+    /// True when the link monitor resynchronized after missing events (e.g. RTNL
+    /// overrun), so a brief outage may have occurred while healthy.
+    pub(crate) resynced: bool,
 }
 
 pub(crate) trait LinkMonitorOps: Send + 'static {

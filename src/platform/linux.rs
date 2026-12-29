@@ -368,6 +368,11 @@ pub(crate) struct LinuxLinkMonitor {
 
 impl LinuxLinkMonitor {
     async fn resync(&mut self, tx: &mpsc::Sender<LinkUpdate>) -> Result<(), NetlinkError> {
+        let was_all_healthy = self
+            .tracker
+            .watched
+            .iter()
+            .all(|state| state.last_issue.is_none());
         let mut updates = Vec::new();
         for index in 0..self.tracker.watched.len() {
             let name = self.tracker.watched[index].name.clone();
@@ -378,9 +383,33 @@ impl LinuxLinkMonitor {
                 updates.push(update);
             }
         }
-        // Emit unhealthy transitions first, then recreations, then ordinary recoveries
-        // so Runtime never sees a transient all-clear or misses a rebind mid-resync.
-        updates.sort_by_key(|update| (update.issue.is_none(), !update.recreated));
+        let all_healthy = self
+            .tracker
+            .watched
+            .iter()
+            .all(|state| state.last_issue.is_none());
+        if was_all_healthy
+            && all_healthy
+            && !updates.iter().any(|update| update.recreated)
+            && let Some(first) = self.tracker.watched.first()
+        {
+            // Overrun while healthy may have hidden a brief outage on any watched
+            // interface (including a non-shaper bind device); fold into one resync
+            // recovery so probes flush and shaper rates replay if needed.
+            let shaper_replaced = updates.iter().any(|update| update.shaper_replaced);
+            updates.clear();
+            updates.push(LinkUpdate {
+                interface: first.name.clone(),
+                issue: None,
+                recreated: false,
+                shaper_replaced,
+                resynced: true,
+            });
+        } else {
+            // Emit unhealthy transitions first, then recreations, then ordinary recoveries
+            // so Runtime never sees a transient all-clear or misses a rebind mid-resync.
+            updates.sort_by_key(|update| (update.issue.is_none(), !update.recreated));
+        }
         for update in updates {
             if tx.send(update).await.is_err() {
                 return Ok(());
@@ -541,6 +570,7 @@ impl WatchedState {
             issue,
             recreated,
             shaper_replaced,
+            resynced: false,
         })
     }
 }

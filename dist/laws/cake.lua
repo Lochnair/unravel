@@ -549,7 +549,9 @@ function law:on_clock_step(ctx)
   ctx:log("warn", "cake: local clock step, resetting baselines")
   self.baselines = {}
   self.window = {}
-  set_min_rates(self, ctx)
+  if not self.paused then
+    set_min_rates(self, ctx)
+  end
   -- The hook gets no time; the settle period starts at the next reply.
   self.settle_pending = true
   -- Restart the reply timeout too, so the settle period does not trip it.
@@ -557,6 +559,7 @@ function law:on_clock_step(ctx)
 end
 
 function law:on_link_change(event, ctx)
+  self.paused = not event.healthy
   if event.healthy then
     self.settle_pending = true
     self.timed_out = false

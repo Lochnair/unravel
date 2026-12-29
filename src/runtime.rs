@@ -280,6 +280,7 @@ impl Runtime {
 
         let mut health_tracker =
             LinkHealthTracker::new(self.link_health_tx.borrow().issues.clone());
+        let mut wire_refresh_pending = [false; 2];
 
         let mut previous = if self.link_health_tx.borrow().is_healthy() {
             self.platform
@@ -311,6 +312,7 @@ impl Runtime {
                         update,
                         &mut previous,
                         &mut generation,
+                        &mut wire_refresh_pending,
                     )
                     .await?;
                 }
@@ -320,7 +322,10 @@ impl Runtime {
                         self.clock_steps_tx.send_replace(Some(step));
                     }
                 }
-                _ = ticker.tick() => self.sample_traffic(&mut previous, &mut generation).await,
+                _ = ticker.tick() => {
+                    self.sample_traffic(&mut previous, &mut generation, &mut wire_refresh_pending)
+                        .await;
+                }
             }
         }
     }
@@ -331,6 +336,7 @@ impl Runtime {
         update: LinkUpdate,
         previous: &mut Option<(Instant, InterfaceStats)>,
         generation: &mut u16,
+        wire_refresh_pending: &mut [bool; 2],
     ) -> anyhow::Result<()> {
         match tracker.apply(update) {
             LinkTransition::Unhealthy { interface, issue } => {
@@ -363,7 +369,18 @@ impl Runtime {
                         let Some(shaper) = self.shaper(direction) else {
                             continue;
                         };
-                        wire_changed |= self.refresh_wire_packet_bytes(direction, shaper).await;
+                        let pending = &mut wire_refresh_pending[direction_index(direction)];
+                        match self
+                            .refresh_wire_packet_bytes(direction, shaper, true)
+                            .await
+                        {
+                            WireRefresh::Changed => {
+                                *pending = false;
+                                wire_changed = true;
+                            }
+                            WireRefresh::Unchanged => *pending = false,
+                            WireRefresh::Failed => *pending = true,
+                        }
                         if self.dry_run {
                             continue;
                         }
@@ -399,7 +416,14 @@ impl Runtime {
                         continue;
                     }
                     matched = true;
-                    self.refresh_wire_packet_bytes(direction, shaper).await;
+                    let pending = &mut wire_refresh_pending[direction_index(direction)];
+                    match self
+                        .refresh_wire_packet_bytes(direction, shaper, true)
+                        .await
+                    {
+                        WireRefresh::Changed | WireRefresh::Unchanged => *pending = false,
+                        WireRefresh::Failed => *pending = true,
+                    }
                     if self.dry_run {
                         continue;
                     }
@@ -487,6 +511,7 @@ impl Runtime {
         &self,
         previous: &mut Option<(Instant, InterfaceStats)>,
         generation: &mut u16,
+        wire_refresh_pending: &mut [bool; 2],
     ) {
         if !self.link_health_tx.borrow().is_healthy() {
             if previous.take().is_some() {
@@ -494,6 +519,38 @@ impl Runtime {
             }
             self.traffic_tx.send_replace(None);
             return;
+        }
+
+        if wire_refresh_pending.iter().any(|&pending| pending) {
+            let _shaper_guard = self.shaper_lock.lock().await;
+            if self.link_health_tx.borrow().is_healthy() {
+                let mut wire_changed = false;
+                for direction in [Direction::Download, Direction::Upload] {
+                    let pending = &mut wire_refresh_pending[direction_index(direction)];
+                    if !*pending {
+                        continue;
+                    }
+                    let Some(shaper) = self.shaper(direction) else {
+                        *pending = false;
+                        continue;
+                    };
+                    match self
+                        .refresh_wire_packet_bytes(direction, shaper, false)
+                        .await
+                    {
+                        WireRefresh::Changed => {
+                            *pending = false;
+                            wire_changed = true;
+                        }
+                        WireRefresh::Unchanged => *pending = false,
+                        WireRefresh::Failed => {}
+                    }
+                }
+                if wire_changed {
+                    self.shaper_changes_tx
+                        .send_modify(|revision| *revision = revision.wrapping_add(1));
+                }
+            }
         }
 
         let stats = match self.platform.read_stats(&self.traffic_interface).await {
@@ -647,7 +704,12 @@ impl Runtime {
         self.apply_platform_rate(direction, shaper, rate_kbps).await
     }
 
-    async fn refresh_wire_packet_bytes(&self, direction: Direction, shaper: &Shaper) -> bool {
+    async fn refresh_wire_packet_bytes(
+        &self,
+        direction: Direction,
+        shaper: &Shaper,
+        warn_on_error: bool,
+    ) -> WireRefresh {
         match self.platform.wire_packet_bytes(direction).await {
             Ok(bytes) => {
                 let previous = shaper.wire_packet_bytes.send_replace(bytes);
@@ -656,16 +718,23 @@ impl Runtime {
                         "Refreshed {direction:?} wire packet size on {}: {previous:?} -> {bytes:?}",
                         shaper.interface
                     );
-                    return true;
+                    return WireRefresh::Changed;
                 }
-                false
+                WireRefresh::Unchanged
             }
             Err(error) => {
-                warn!(
-                    "Couldn't refresh the wire packet size of {}: {error}",
-                    shaper.interface
-                );
-                false
+                if warn_on_error {
+                    warn!(
+                        "Couldn't refresh the wire packet size of {}: {error}",
+                        shaper.interface
+                    );
+                } else {
+                    debug!(
+                        "Retrying wire packet size refresh of {} failed: {error}",
+                        shaper.interface
+                    );
+                }
+                WireRefresh::Failed
             }
         }
     }
@@ -694,6 +763,20 @@ impl Runtime {
         self.metrics.send(Metric::rate(direction, rate_kbps));
 
         Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WireRefresh {
+    Changed,
+    Unchanged,
+    Failed,
+}
+
+fn direction_index(direction: Direction) -> usize {
+    match direction {
+        Direction::Download => 0,
+        Direction::Upload => 1,
     }
 }
 
@@ -788,12 +871,14 @@ impl LinkHealthTracker {
 
         let recreated = std::mem::take(&mut self.outage_recreated);
         let shaper_reset = std::mem::take(&mut self.outage_shaper_reset);
-        if recreated {
+        if recreated || update.resynced {
             self.next_recovery_id += 1;
-            self.health.recreation_id += 1;
+            if recreated {
+                self.health.recreation_id += 1;
+            }
             let recovery = LinkRecovery {
                 id: self.next_recovery_id,
-                recreated: true,
+                recreated,
                 shaper_reset: shaper_reset || update.shaper_replaced,
             };
             self.health.last_recovery = Some(recovery);
