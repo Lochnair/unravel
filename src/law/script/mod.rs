@@ -225,8 +225,11 @@ pub(super) struct ScriptLaw {
 }
 
 impl ScriptLaw {
-    /// `config` is the `law.script` table: `path` plus the script's own config.
-    pub fn new(mut table: serde_json::Map<String, serde_json::Value>) -> anyhow::Result<Self> {
+    /// `table` is the `law.script` table: `path` plus the script's own config.
+    pub fn new(
+        mut table: serde_json::Map<String, serde_json::Value>,
+        coerce_uci: bool,
+    ) -> anyhow::Result<Self> {
         let path = match table.remove("path") {
             Some(serde_json::Value::String(path)) => PathBuf::from(path),
             Some(_) => anyhow::bail!("law.script.path must be a string"),
@@ -259,7 +262,7 @@ impl ScriptLaw {
         let config = backend
             .config()
             .with_context(|| format!("Reading the config of {}", path.display()))?
-            .apply(table)?;
+            .apply(table, coerce_uci)?;
         // Rules between options. This runs for --check-config too, unlike init.
         let problems = backend
             .validate(&config)
