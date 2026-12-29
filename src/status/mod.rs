@@ -417,7 +417,7 @@ impl DirectionHistory {
         // The mean of every report made during the slot.
         let reports = delay.count - self.delay.count;
         let delay_ms =
-            (reports > 0).then(|| (delay.total_ms - self.delay.total_ms) / reports as f64);
+            (reports > 0).then_some((delay.total_ms - self.delay.total_ms) / reports as f64);
         self.delay = delay;
         self.slots.push_back(Slot {
             rate_kbps,
